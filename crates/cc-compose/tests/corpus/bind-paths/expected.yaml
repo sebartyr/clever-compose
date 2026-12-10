@@ -9,20 +9,20 @@ services:
       default: null
     volumes:
       - type: bind
-        source: /home/sebartyr/cc-compose/clever-compose/crates/cc-compose/tests/corpus/bind-paths/conf/app.conf
+        source: <project>/conf/app.conf
         target: /etc/app.conf
         read_only: true
         bind: {}
       - type: bind
-        source: /home/sebartyr/cc-compose/clever-compose/crates/cc-compose/tests/corpus/bind-paths/absent
+        source: <project>/absent
         target: /var/lib/app
         bind: {}
       - type: bind
-        source: /home/sebartyr/cc-compose/clever-compose/crates/cc-compose/tests/corpus/bind-paths/vide
+        source: <project>/vide
         target: /var/cache/app
         bind: {}
       - type: bind
-        source: /home/sebartyr/cc-compose/clever-compose/crates/cc-compose/tests/corpus/bind-paths/interdit
+        source: <project>/interdit
         target: /mnt/interdit
         bind:
           create_host_path: false

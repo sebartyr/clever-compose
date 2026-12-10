@@ -97,9 +97,11 @@ fn corpus_matches_docker_compose_config() {
         if regen || (!expected_path.exists() && !error_path.exists()) {
             match regen_oracle(&dir) {
                 Ok(out) => {
-                    // Le fichier figé ne porte pas le chemin du poste.
+                    // Le fichier figé ne porte pas le chemin du poste, sous
+                    // sa forme canonique ni telle que donnée à l'oracle.
                     let prefix = std::fs::canonicalize(&dir).unwrap().to_string_lossy().to_string();
-                    std::fs::write(&expected_path, out.replace(&prefix, "<project>")).unwrap();
+                    let out = out.replace(&prefix, "<project>").replace(&*dir.to_string_lossy(), "<project>");
+                    std::fs::write(&expected_path, out).unwrap();
                     let _ = std::fs::remove_file(&error_path);
                 }
                 Err(msg) => {
@@ -117,7 +119,17 @@ fn corpus_matches_docker_compose_config() {
             }
             continue;
         }
-        let expected = yaml::load(&std::fs::read_to_string(&expected_path).unwrap(), 0).unwrap();
+        let raw = std::fs::read_to_string(&expected_path).unwrap();
+        // Un chemin du poste figé dans l'oracle (fichier produit hors du
+        // test) ne se compare qu'à l'emplacement où il a été écrit : refus
+        // explicite plutôt qu'un diff sur des `source` qui dépend de la
+        // machine.
+        if raw.contains("/tests/corpus/") {
+            eprintln!("=== {} : expected.yaml porte un chemin absolu du poste au lieu de `<project>` ; le régénérer (le supprimer puis `cargo test`, ou CLEVER_COMPOSE_REGEN_ORACLE=1)", dir.display());
+            failures.push(dir.display().to_string());
+            continue;
+        }
+        let expected = yaml::load(&raw, 0).unwrap();
         let prefix = std::fs::canonicalize(&dir).unwrap().to_string_lossy().to_string();
         let expected = relativize(canonical(unescape_dollars(expected.to_json())), &prefix);
         let actual = actual.map(|a| relativize(a, &prefix));
