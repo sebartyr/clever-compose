@@ -1,6 +1,6 @@
 terraform {
   required_providers {
-    clevercloud = { source = "CleverCloud/clevercloud", version = "~> 2.2" }
+    clevercloud = { source = "CleverCloud/clevercloud", version = "~> 3.1" }
   }
 }
 
@@ -26,6 +26,7 @@ resource "clevercloud_networkgroup" "default" {
 
 resource "clevercloud_docker" "web" {
   name               = "networks-single-web"
+  tags               = ["compose-service=web", "compose-spec=3e7dfbe1271c4c6f31717dfd90d45ad1"]
   region             = "par"
   smallest_flavor    = "XS"
   biggest_flavor     = "XS"
@@ -48,6 +49,7 @@ resource "clevercloud_docker" "web" {
 
 resource "clevercloud_docker" "api" {
   name               = "networks-single-api"
+  tags               = ["compose-service=api", "compose-spec=3e7dfbe1271c4c6f31717dfd90d45ad1"]
   region             = "par"
   smallest_flavor    = "XS"
   biggest_flavor     = "XS"

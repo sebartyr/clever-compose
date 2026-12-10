@@ -3,7 +3,7 @@
     "required_providers": {
       "clevercloud": {
         "source": "CleverCloud/clevercloud",
-        "version": "~> 2.2"
+        "version": "~> 3.1"
       }
     }
   },
@@ -37,6 +37,10 @@
     "clevercloud_docker": {
       "fixed": {
         "name": "scaling-fixed",
+        "tags": [
+          "compose-service=fixed",
+          "compose-spec=7ed1aecaf191a71f6301899140956ee5"
+        ],
         "region": "par",
         "smallest_flavor": "M",
         "biggest_flavor": "M",
@@ -55,6 +59,10 @@
       },
       "auto": {
         "name": "scaling-auto",
+        "tags": [
+          "compose-service=auto",
+          "compose-spec=7ed1aecaf191a71f6301899140956ee5"
+        ],
         "region": "par",
         "smallest_flavor": "S",
         "biggest_flavor": "L",
@@ -73,6 +81,10 @@
       },
       "capped": {
         "name": "scaling-capped",
+        "tags": [
+          "compose-service=capped",
+          "compose-spec=7ed1aecaf191a71f6301899140956ee5"
+        ],
         "region": "par",
         "smallest_flavor": "3XL",
         "biggest_flavor": "3XL",

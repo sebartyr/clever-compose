@@ -1,6 +1,6 @@
 terraform {
   required_providers {
-    clevercloud = { source = "CleverCloud/clevercloud", version = "~> 2.2" }
+    clevercloud = { source = "CleverCloud/clevercloud", version = "~> 3.1" }
   }
 }
 
@@ -39,6 +39,7 @@ resource "clevercloud_mysql" "db" {
 
 resource "clevercloud_docker" "wordpress" {
   name               = "wordpress-addon-wordpress"
+  tags               = ["compose-service=wordpress", "compose-spec=a964eb627f2fac67e8cbb8509eb6ad4c"]
   region             = "par"
   smallest_flavor    = "XS"
   biggest_flavor     = "XS"

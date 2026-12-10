@@ -3,7 +3,7 @@
     "required_providers": {
       "clevercloud": {
         "source": "CleverCloud/clevercloud",
-        "version": "~> 2.2"
+        "version": "~> 3.1"
       }
     }
   },
@@ -61,6 +61,10 @@
     "clevercloud_docker": {
       "app": {
         "name": "private-registry-app",
+        "tags": [
+          "compose-service=app",
+          "compose-spec=2e1635890a217ca2cfc876398bf542ca"
+        ],
         "region": "par",
         "smallest_flavor": "XS",
         "biggest_flavor": "XS",

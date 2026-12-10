@@ -101,7 +101,9 @@ fn corpus_terraform_validates() {
     // Le test vise le provider publié, pas un `dev_overrides` du poste
     // (`~/.terraformrc`) ni un build local dans `~/.terraform.d/plugins`
     // (miroir implicite, qui exclut le registre pour ce provider) :
-    // configuration CLI réduite à l'installation directe.
+    // configuration CLI réduite à l'installation directe. `init -upgrade` :
+    // les `.terraform.lock.hcl` (ignorés par git) suivent la contrainte
+    // émise au lieu de garder une version antérieure du provider.
     let rc = cache.join("direct.tfrc");
     std::fs::write(&rc, "provider_installation {\n  direct {}\n}\n").unwrap();
     let tf_env = |c: &mut Command| {
@@ -119,7 +121,7 @@ fn corpus_terraform_validates() {
         // rendu depuis la même structure (`hcl/main.tf`, `file()` relatif).
         let work = dir.join("export");
         let mut cmd = Command::new(&tf);
-        cmd.args(["init", "-input=false", "-backend=false", "-no-color"]).current_dir(&work);
+        cmd.args(["init", "-upgrade", "-input=false", "-backend=false", "-no-color"]).current_dir(&work);
         tf_env(&mut cmd);
         let init = cmd.output().unwrap();
         if !init.status.success() {
@@ -139,7 +141,7 @@ fn corpus_terraform_validates() {
         let hcl = work.join("hcl");
         if hcl.join("main.tf").is_file() {
             let mut cmd = Command::new(&tf);
-            cmd.args(["init", "-input=false", "-backend=false", "-no-color"]).current_dir(&hcl);
+            cmd.args(["init", "-upgrade", "-input=false", "-backend=false", "-no-color"]).current_dir(&hcl);
             tf_env(&mut cmd);
             let init = cmd.output().unwrap();
             let mut cmd = Command::new(&tf);
@@ -153,4 +155,29 @@ fn corpus_terraform_validates() {
         }
     }
     assert!(failures.is_empty(), "terraform validate en échec : {failures:?}");
+}
+
+/// Provider 3.1.0 : `tags` posés sans `compose-project=` (une application
+/// de Terraform reste à `terraform destroy`), et l'id réel
+/// `elasticsearch_xxx` refusé par `dependencies` annoncé.
+#[test]
+fn provider_3_1_tags_and_elasticsearch_dependency() {
+    let dir = corpus_dir().join("private-registry");
+    let fixture = fixture_from_file(&dir.join("images.json")).unwrap();
+    let topts: PlanTestOptions = serde_json::from_str(&std::fs::read_to_string(dir.join("plan-options.json")).unwrap()).unwrap();
+    let opts = PlanOptions {
+        project: Options { project_dir: dir.clone(), files: Vec::new(), project_name: None, env_files: Vec::new(), profiles: Vec::new(), confine: false },
+        allow_ephemeral: topts.allow_ephemeral,
+        private_registries: Some(topts.private_registries.clone()),
+        build_flavor: topts.build_flavor.clone(),
+    };
+    let mut diags = Diagnostics::default();
+    let plan = run(&opts, &fixture, &mut diags).expect("plan");
+    let mut diags = Diagnostics::default();
+    let tf = terraform::emit(&plan, &terraform::Options { out_dir: &dir.join("export"), project_dir: &dir, repository: None }, &mut diags);
+    assert_eq!(tf["terraform"]["required_providers"]["clevercloud"]["version"], "~> 3.1");
+    let tags: Vec<&str> = tf["resource"]["clevercloud_docker"]["app"]["tags"].as_array().unwrap().iter().map(|t| t.as_str().unwrap()).collect();
+    assert!(tags.contains(&"compose-service=app"), "{tags:?}");
+    assert!(!tags.iter().any(|t| t.starts_with("compose-project=")), "{tags:?}");
+    assert!(diags.items.iter().any(|d| d.code == "terraform-dependency-es"), "avertissement attendu");
 }

@@ -10,16 +10,17 @@ fichier. Régénérer avec la même requête ; ne pas éditer à la main.
 
 # terraform-provider-schema.json
 
-Sortie de `terraform providers schema -json` (Terraform 1.16.2) pour le
-provider `CleverCloud/clevercloud` **2.2.0**, le 16/09/2026, réduite aux
-ressources utilisées (`clevercloud_docker`, `clevercloud_networkgroup`, les
-addons `postgresql`, `mysql`, `redis`, `mongodb`, `elasticsearch`,
-`configprovider`, et depuis le 18/09/2026 `cellar` et `cellar_bucket`,
-relus dans le schéma régénéré du même provider 2.2.0). Les sources du provider étaient en local dans
-`~/cc-compose/terraform-provider-clevercloud` (absentes du poste le
-18/09/2026 : les recloner pour lire le comportement derrière le schéma,
-`pkg/resources/application/git.go` pour `deployment`,
-`pkg/resources/ng.go` pour `networkgroups`, `dependencies.go`).
+Sortie de `terraform providers schema -json` (Terraform 1.15.9) pour le
+provider `CleverCloud/clevercloud` **3.1.0**, le 10/12/2026 (2.2.0
+auparavant), réduite aux ressources utilisées (`clevercloud_docker`,
+`clevercloud_networkgroup`, les addons `postgresql`, `mysql`, `redis`,
+`mongodb`, `elasticsearch`, `configprovider`, `cellar` et `cellar_bucket`).
+La version est aussi `PROVIDER_VERSION` dans `emit/terraform.rs` (contrainte
+émise `~> 3.1`) : les changer ensemble. Sources du provider : clone dans
+`../terraform-provider-clevercloud` (à côté de ce dépôt), lues au tag
+`v3.1.0` (`pkg/resources/application/{deployment,git,dependencies}.go`,
+`pkg/resources/ng.go`, `application/docker/env.go` pour les variables
+réservées, `pkg/regex.go` pour les ids admis par `dependencies`).
 
 Sert à l'émetteur Terraform pour les noms de ressources et d'attributs
 (CLAUDE.md §10 : jamais de mémoire). Régénérer avec un `main.tf` qui

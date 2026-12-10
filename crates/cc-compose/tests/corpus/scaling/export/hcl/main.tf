@@ -1,6 +1,6 @@
 terraform {
   required_providers {
-    clevercloud = { source = "CleverCloud/clevercloud", version = "~> 2.2" }
+    clevercloud = { source = "CleverCloud/clevercloud", version = "~> 3.1" }
   }
 }
 
@@ -26,6 +26,7 @@ resource "clevercloud_networkgroup" "default" {
 
 resource "clevercloud_docker" "fixed" {
   name               = "scaling-fixed"
+  tags               = ["compose-service=fixed", "compose-spec=7ed1aecaf191a71f6301899140956ee5"]
   region             = "par"
   smallest_flavor    = "M"
   biggest_flavor     = "M"
@@ -45,6 +46,7 @@ resource "clevercloud_docker" "fixed" {
 
 resource "clevercloud_docker" "auto" {
   name               = "scaling-auto"
+  tags               = ["compose-service=auto", "compose-spec=7ed1aecaf191a71f6301899140956ee5"]
   region             = "par"
   smallest_flavor    = "S"
   biggest_flavor     = "L"
@@ -64,6 +66,7 @@ resource "clevercloud_docker" "auto" {
 
 resource "clevercloud_docker" "capped" {
   name               = "scaling-capped"
+  tags               = ["compose-service=capped", "compose-spec=7ed1aecaf191a71f6301899140956ee5"]
   region             = "par"
   smallest_flavor    = "3XL"
   biggest_flavor     = "3XL"

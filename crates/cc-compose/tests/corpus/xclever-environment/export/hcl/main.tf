@@ -1,6 +1,6 @@
 terraform {
   required_providers {
-    clevercloud = { source = "CleverCloud/clevercloud", version = "~> 2.2" }
+    clevercloud = { source = "CleverCloud/clevercloud", version = "~> 3.1" }
   }
 }
 
@@ -52,6 +52,7 @@ resource "clevercloud_postgresql" "db2" {
 
 resource "clevercloud_docker" "app" {
   name               = "xclever-environment-app"
+  tags               = ["compose-service=app", "compose-spec=fbcfa2da4c410c866c34c5f0131504d5"]
   region             = "par"
   smallest_flavor    = "XS"
   biggest_flavor     = "XS"

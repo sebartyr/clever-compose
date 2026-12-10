@@ -1,6 +1,6 @@
 terraform {
   required_providers {
-    clevercloud = { source = "CleverCloud/clevercloud", version = "~> 2.2" }
+    clevercloud = { source = "CleverCloud/clevercloud", version = "~> 3.1" }
   }
 }
 
@@ -39,6 +39,7 @@ resource "clevercloud_postgresql" "plausible_db" {
 
 resource "clevercloud_docker" "plausible_events_db" {
   name               = "plausible-plausible_events_db"
+  tags               = ["compose-service=plausible_events_db", "compose-spec=9f6f941066f236936479d8a2b1a7a52f"]
   region             = "par"
   smallest_flavor    = "XS"
   biggest_flavor     = "XS"
@@ -62,6 +63,7 @@ resource "clevercloud_docker" "plausible_events_db" {
 
 resource "clevercloud_docker" "plausible" {
   name               = "plausible-plausible"
+  tags               = ["compose-service=plausible", "compose-spec=9f6f941066f236936479d8a2b1a7a52f"]
   region             = "par"
   smallest_flavor    = "XS"
   biggest_flavor     = "XS"

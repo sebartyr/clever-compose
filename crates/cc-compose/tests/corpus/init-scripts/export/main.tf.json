@@ -3,7 +3,7 @@
     "required_providers": {
       "clevercloud": {
         "source": "CleverCloud/clevercloud",
-        "version": "~> 2.2"
+        "version": "~> 3.1"
       }
     }
   },
@@ -51,6 +51,10 @@
     "clevercloud_docker": {
       "db_init": {
         "name": "init-scripts-db-init",
+        "tags": [
+          "compose-service=db-init",
+          "compose-spec=9fbb301c3c1c91de1fe99c5ae8acc5b9"
+        ],
         "region": "par",
         "smallest_flavor": "XS",
         "biggest_flavor": "XS",
@@ -69,6 +73,10 @@
       },
       "api": {
         "name": "init-scripts-api",
+        "tags": [
+          "compose-service=api",
+          "compose-spec=9fbb301c3c1c91de1fe99c5ae8acc5b9"
+        ],
         "region": "par",
         "smallest_flavor": "XS",
         "biggest_flavor": "XS",

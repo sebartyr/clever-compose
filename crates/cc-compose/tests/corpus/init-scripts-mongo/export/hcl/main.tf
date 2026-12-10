@@ -1,6 +1,6 @@
 terraform {
   required_providers {
-    clevercloud = { source = "CleverCloud/clevercloud", version = "~> 2.2" }
+    clevercloud = { source = "CleverCloud/clevercloud", version = "~> 3.1" }
   }
 }
 
@@ -50,6 +50,7 @@ resource "clevercloud_redis" "cache" {
 
 resource "clevercloud_docker" "mongo_init" {
   name               = "init-scripts-mongo-mongo-init"
+  tags               = ["compose-service=mongo-init", "compose-spec=384c4a34423c33de5c04e4446cf23a01"]
   region             = "par"
   smallest_flavor    = "XS"
   biggest_flavor     = "XS"
@@ -67,6 +68,7 @@ resource "clevercloud_docker" "mongo_init" {
 
 resource "clevercloud_docker" "api" {
   name               = "init-scripts-mongo-api"
+  tags               = ["compose-service=api", "compose-spec=384c4a34423c33de5c04e4446cf23a01"]
   region             = "par"
   smallest_flavor    = "XS"
   biggest_flavor     = "XS"

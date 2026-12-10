@@ -57,7 +57,8 @@ clés est refusée avec un diagnostic clair plutôt qu'approximée.
   `~/axo` (API, `crates/api/networkgroup`), `~/ovd` (ancienne API),
   `~/rubydeployer` (déployeur), `~/supernova` (hyperviseur),
   `~/cc-compose/compose` (Docker Compose, compose-go dans `~/go/pkg/mod`),
-  `~/cc-compose/clevercloud-sdk-rust` (SDK), `~/cc-compose/terraform-provider-clevercloud`.
+  `~/cc-compose/clevercloud-sdk-rust` (SDK), `../terraform-provider-clevercloud`
+  (à côté de ce dépôt, lu au tag de la version épinglée).
 - **Ce qui est fetché ou dérivé ne se code pas en dur, se relit** : schéma
   du provider Terraform, catalogue des addons, flavors, config des images
   (`data/PROVENANCE.md` dit d'où vient chaque fichier et comment le régénérer).
@@ -296,6 +297,7 @@ qui avertit aussi ; `.env` à côté du compose ou `--env-file`),
 `network-groups-unspecified`, `network-groups-merged`, `service-unreachable`,
 `proxy-resolver`, `port-assumed-http`, `redirection-tcp-multiple`,
 `replicas-fixed`, `resources-capped`, `terraform-task`, `terraform-udp`,
+`terraform-dependency-es`,
 `path-outside-project`, `secret-environment-confined` (projet déposé sur
 un serveur : `Options::confine`, aucun fichier lu hors de son répertoire,
 aucune variable d'environnement ni identifiant Docker du serveur,
@@ -354,13 +356,18 @@ structure. Cellar : `clevercloud_cellar` (nom seul) et
 `<service>.m.<ng>.cc-ng.cloud`, validé par le provider contre `cc-ng.cloud`),
 `deployment { repository = var.repository, commit = "refs/heads/clever-compose/<service>" }`
 (`repository` accepte `file://` : dépôt local ouvert sur place),
-`dependencies` vers les ids d'addons. `export --branches` **prolonge** les
+`dependencies` vers les ids d'addons, `tags` avec `compose-service=` et
+`compose-spec=` mais **jamais `compose-project=`** (marque d'une app de
+`up` : `down` laisse celles de Terraform, 10/12/2026). Provider épinglé :
+**3.1.0** (`~> 3.1`). `export --branches` **prolonge** les
 branches `clever-compose/<service>` du dépôt du projet (même règle que le
 push : l'arbre décide, l'historique reste). Aucun secret en littéral : références d'addon
 expansées par le shim, secrets en `file()` ou variables sensibles.
 
-Manques du provider (avertissements d'export, PR candidates) : lifetime Task,
-redirections UDP, tags d'application.
+Manques du provider 3.1.0 (avertissements d'export, PR candidates) :
+lifetime Task, redirections UDP, options d'addon (DocumentDB),
+`elasticsearch_xxx` refusé par `dependencies` (corrigé sur `master`, non
+publié : `terraform-dependency-es`).
 
 ---
 

@@ -1,6 +1,6 @@
 terraform {
   required_providers {
-    clevercloud = { source = "CleverCloud/clevercloud", version = "~> 2.2" }
+    clevercloud = { source = "CleverCloud/clevercloud", version = "~> 3.1" }
   }
 }
 
@@ -39,6 +39,7 @@ resource "clevercloud_postgresql" "db" {
 
 resource "clevercloud_docker" "gitea" {
   name               = "gitea-gitea"
+  tags               = ["compose-service=gitea", "compose-spec=9aa14d857c9c7c91984add8639f6f607"]
   region             = "par"
   smallest_flavor    = "XS"
   biggest_flavor     = "XS"

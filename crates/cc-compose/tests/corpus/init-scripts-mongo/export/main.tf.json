@@ -3,7 +3,7 @@
     "required_providers": {
       "clevercloud": {
         "source": "CleverCloud/clevercloud",
-        "version": "~> 2.2"
+        "version": "~> 3.1"
       }
     }
   },
@@ -63,6 +63,10 @@
     "clevercloud_docker": {
       "mongo_init": {
         "name": "init-scripts-mongo-mongo-init",
+        "tags": [
+          "compose-service=mongo-init",
+          "compose-spec=384c4a34423c33de5c04e4446cf23a01"
+        ],
         "region": "par",
         "smallest_flavor": "XS",
         "biggest_flavor": "XS",
@@ -81,6 +85,10 @@
       },
       "api": {
         "name": "init-scripts-mongo-api",
+        "tags": [
+          "compose-service=api",
+          "compose-spec=384c4a34423c33de5c04e4446cf23a01"
+        ],
         "region": "par",
         "smallest_flavor": "XS",
         "biggest_flavor": "XS",

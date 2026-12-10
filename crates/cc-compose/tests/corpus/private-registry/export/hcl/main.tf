@@ -1,6 +1,6 @@
 terraform {
   required_providers {
-    clevercloud = { source = "CleverCloud/clevercloud", version = "~> 2.2" }
+    clevercloud = { source = "CleverCloud/clevercloud", version = "~> 3.1" }
   }
 }
 
@@ -51,6 +51,7 @@ resource "clevercloud_elasticsearch" "search" {
 
 resource "clevercloud_docker" "app" {
   name               = "private-registry-app"
+  tags               = ["compose-service=app", "compose-spec=2e1635890a217ca2cfc876398bf542ca"]
   region             = "par"
   smallest_flavor    = "XS"
   biggest_flavor     = "XS"

@@ -1,6 +1,6 @@
 terraform {
   required_providers {
-    clevercloud = { source = "CleverCloud/clevercloud", version = "~> 2.2" }
+    clevercloud = { source = "CleverCloud/clevercloud", version = "~> 3.1" }
   }
 }
 
@@ -26,6 +26,7 @@ resource "clevercloud_networkgroup" "default" {
 
 resource "clevercloud_docker" "plain" {
   name               = "build-flavor-plain"
+  tags               = ["compose-service=plain", "compose-spec=98fcf00120eb071014f6e68a4581acd7"]
   region             = "par"
   smallest_flavor    = "XS"
   biggest_flavor     = "XS"
@@ -46,6 +47,7 @@ resource "clevercloud_docker" "plain" {
 
 resource "clevercloud_docker" "big" {
   name               = "build-flavor-big"
+  tags               = ["compose-service=big", "compose-spec=98fcf00120eb071014f6e68a4581acd7"]
   region             = "par"
   smallest_flavor    = "XS"
   biggest_flavor     = "XS"
@@ -66,6 +68,7 @@ resource "clevercloud_docker" "big" {
 
 resource "clevercloud_docker" "inline" {
   name               = "build-flavor-inline"
+  tags               = ["compose-service=inline", "compose-spec=98fcf00120eb071014f6e68a4581acd7"]
   region             = "par"
   smallest_flavor    = "XS"
   biggest_flavor     = "XS"

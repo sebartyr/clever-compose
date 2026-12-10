@@ -1,6 +1,6 @@
 terraform {
   required_providers {
-    clevercloud = { source = "CleverCloud/clevercloud", version = "~> 2.2" }
+    clevercloud = { source = "CleverCloud/clevercloud", version = "~> 3.1" }
   }
 }
 
@@ -26,6 +26,7 @@ resource "clevercloud_networkgroup" "default" {
 
 resource "clevercloud_docker" "db" {
   name               = "redirections-db"
+  tags               = ["compose-service=db", "compose-spec=ab46b6e9e5851eda9d6f09c939d555f5"]
   region             = "par"
   smallest_flavor    = "XS"
   biggest_flavor     = "XS"
@@ -51,6 +52,7 @@ resource "clevercloud_docker" "db" {
 
 resource "clevercloud_docker" "game" {
   name               = "redirections-game"
+  tags               = ["compose-service=game", "compose-spec=ab46b6e9e5851eda9d6f09c939d555f5"]
   region             = "par"
   smallest_flavor    = "XS"
   biggest_flavor     = "XS"

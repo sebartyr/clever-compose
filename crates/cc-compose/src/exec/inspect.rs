@@ -66,9 +66,10 @@ pub struct ProjectApp {
     pub info: AppInfo,
     pub tags: Vec<String>,
     /// Portée par le tag `compose-project=` (créée par `up`). Sinon, elle a
-    /// le nom attendu mais vient d'ailleurs (export Terraform appliqué : le
-    /// provider n'a pas d'attribut `tags` sur les applications) : `ps` et
-    /// `logs` la montrent, `down` la laisse à son propriétaire.
+    /// le nom attendu mais vient d'ailleurs (export Terraform appliqué : il
+    /// pose `compose-service=` et `compose-spec=` mais jamais
+    /// `compose-project=`, décision du 10/12/2026) : `ps` et `logs` la
+    /// montrent, `down` la laisse à son propriétaire.
     pub tagged: bool,
 }
 

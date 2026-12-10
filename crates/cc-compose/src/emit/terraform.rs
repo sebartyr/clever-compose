@@ -1,9 +1,9 @@
 //! Émetteur Terraform : `main.tf.json`, syntaxe JSON native de Terraform,
 //! sans règle d'échappement HCL à gérer, validable par `terraform validate`.
 //! Noms de ressources et d'attributs : `data/terraform-provider-schema.json`
-//! (provider 2.2.0), relus ici et non mémorisés.
+//! (provider [`PROVIDER_VERSION`]), relus ici et non mémorisés.
 //!
-//! Contraintes du provider 2.2.0 (schéma et sources `pkg/resources`) :
+//! Contraintes du provider 3.1.0 (schéma et sources `pkg/resources`) :
 //! - `networkgroups[].fqdn` est requis, validé contre les suffixes DNS de la
 //!   plateforme (`cc-ng.cloud`) et ne peut pas référencer l'id de sa propre
 //!   ressource : on y pose l'alias `<service>.m.<ng>.cc-ng.cloud`, accepté
@@ -14,7 +14,20 @@
 //!   `resolveTargetCommit`) et `repository` accepte `file://` (dépôt local
 //!   ouvert sur place, sans clone) ;
 //! - `dependencies` accepte les ids réels des addons (`postgresql_xxx`), ce
-//!   que `.id` des ressources addon renvoie ;
+//!   que `.id` des ressources addon renvoie, **sauf `elasticsearch_xxx`**
+//!   (préfixe absent de `ServiceRegExp` en 3.1.0, corrigé après la version
+//!   par 072ff1c, issue #518) : avertissement `terraform-dependency-es` ;
+//! - un addon membre d'un groupe y est inscrit avec son id réel depuis 3.1.0
+//!   (2b64e31 ; en 2.2.0 avec `addon_xxx`, donc sans peer) ;
+//! - `tags` (3.0.0) : absent, Terraform ne gère pas les tags ; présent, il
+//!   les possède tous. On y pose ceux du plan **sauf `compose-project=`**,
+//!   qui marque une application créée par `up` : `down` laisse ainsi les
+//!   applications de Terraform à `terraform destroy` (décision du
+//!   10/12/2026) ;
+//! - `environment` refuse les variables portées par un attribut
+//!   (`CC_DOCKERFILE`, `CC_DOCKER_LOGIN_*`, `CC_DOCKER_BUILDX`, hooks,
+//!   intégrations ; `ReservedEnvironment`, 3.1.0) : on passe par
+//!   `dockerfile` et `registry_*` ;
 //! - `redirection` est un bloc unique et TCP : un seul port, pas d'UDP ;
 //! - `container_port` / `container_port_tcp` posent
 //!   `CC_DOCKER_EXPOSED_*_PORT` : jamais émis (CLAUDE.md §3) ;
@@ -35,6 +48,11 @@ pub struct Options<'a> {
     /// Valeur par défaut de `var.repository` (URL de `origin` du projet).
     pub repository: Option<String>,
 }
+
+/// Version du provider dont `data/terraform-provider-schema.json` est tiré
+/// (`data/PROVENANCE.md`) ; l'export exige la même mineure.
+pub const PROVIDER_VERSION: &str = "3.1.0";
+const PROVIDER_CONSTRAINT: &str = "~> 3.1";
 
 pub fn emit(plan: &Plan, opts: &Options<'_>, diags: &mut Diagnostics) -> J {
     let schema = schema();
@@ -57,11 +75,14 @@ pub fn emit(plan: &Plan, opts: &Options<'_>, diags: &mut Diagnostics) -> J {
             }
             Resource::App(app) => {
                 if app.kind == AppKind::Task {
-                    diags.push(Diagnostic::warning("terraform-task", format!("`{}` est une tâche : le provider 2.2.0 n'a pas d'attribut pour une Clever Task, la ressource est émise comme une application ordinaire", app.service)));
+                    diags.push(Diagnostic::warning("terraform-task", format!("`{}` est une tâche : le provider {PROVIDER_VERSION} n'a pas d'attribut pour une Clever Task, la ressource est émise comme une application ordinaire", app.service)));
                 }
-                check_attrs(&schema, "clevercloud_docker", &["name", "region", "smallest_flavor", "biggest_flavor", "min_instance_count", "max_instance_count", "environment", "networkgroups", "redirection", "vhosts", "dockerfile"], diags);
+                check_attrs(&schema, "clevercloud_docker", &["name", "region", "smallest_flavor", "biggest_flavor", "min_instance_count", "max_instance_count", "environment", "networkgroups", "redirection", "vhosts", "dockerfile", "tags"], diags);
                 let mut res = Map::new();
                 res.insert("name".into(), json!(app.name));
+                // Sans `compose-project=` : voir l'en-tête (propriété de `down`).
+                let tags: Vec<&String> = app.tags.iter().filter(|t| !t.starts_with("compose-project=")).collect();
+                res.insert("tags".into(), json!(tags));
                 res.insert("region".into(), json!(app.region));
                 res.insert("smallest_flavor".into(), json!(app.scaling.min_flavor));
                 res.insert("biggest_flavor".into(), json!(app.scaling.max_flavor));
@@ -119,7 +140,7 @@ pub fn emit(plan: &Plan, opts: &Options<'_>, diags: &mut Diagnostics) -> J {
                     res.insert("redirection".into(), json!({ "namespace": first.namespace }));
                 }
                 for u in redirs.iter().filter(|x| x.protocol == Protocol::Udp) {
-                    diags.push(Diagnostic::warning("terraform-udp", format!("`{}` : la redirection UDP du port {} n'est pas exprimable avec le provider 2.2.0 (bloc `redirection` TCP seulement) ; à créer à la main", app.service, u.target_port)));
+                    diags.push(Diagnostic::warning("terraform-udp", format!("`{}` : la redirection UDP du port {} n'est pas exprimable avec le provider {PROVIDER_VERSION} (bloc `redirection` TCP seulement) ; à créer à la main", app.service, u.target_port)));
                 }
                 let vhosts: Vec<J> = plan.resources.iter().filter_map(|r| match r {
                     Resource::Domain(d) if d.app == app.id => Some(json!({ "fqdn": d.fqdn })),
@@ -156,6 +177,9 @@ pub fn emit(plan: &Plan, opts: &Options<'_>, diags: &mut Diagnostics) -> J {
                             return Some(json!(format!("${{var.{}}}", existing_addon_var(svc, &addon.name, &mut variables))));
                         }
                         let resource = addon_resource_type(&addon.provider)?;
+                        if resource == "clevercloud_elasticsearch" {
+                            diags.push(Diagnostic::warning("terraform-dependency-es", format!("`{}` : le provider {PROVIDER_VERSION} refuse l'id réel `elasticsearch_xxx` dans `dependencies` (« neither an App ID or a Real ID ») dès qu'il est connu, donc au plan qui suit la création de `{svc}` ; corrigé dans le provider après {PROVIDER_VERSION} (issue #518) : à défaut, retirer la dépendance et lier l'addon à la main (`clever service link-addon`)", app.service)));
+                        }
                         Some(json!(format!("${{{resource}.{}.id}}", ident(svc))))
                     })
                     .collect();
@@ -166,12 +190,12 @@ pub fn emit(plan: &Plan, opts: &Options<'_>, diags: &mut Diagnostics) -> J {
                 dockers.insert(ident(&app.service), J::Object(res));
             }
             Resource::Addon(a) => {
-                // Options de création sans attribut dans le provider 2.2.0
+                // Options de création sans attribut dans le provider
                 // (`documentdb`) : la ressource est omise plutôt qu'émise sans
                 // l'option, ce qui donnerait un addon différent.
                 if !a.options.is_empty() {
                     let var = external_addon_var(&a.service, &mut variables);
-                    diags.push(Diagnostic::warning("terraform-addon-options", format!("addon `{}` : l'option {} n'a pas d'attribut dans le provider 2.2.0 ; ressource omise, à créer hors Terraform (`bootstrap.sh` sait le faire) et à désigner par la variable `{var}` (son id réel)", a.name, a.options.iter().map(|(k, v)| format!("`{k}={v}`")).collect::<Vec<_>>().join(", "))));
+                    diags.push(Diagnostic::warning("terraform-addon-options", format!("addon `{}` : l'option {} n'a pas d'attribut dans le provider {PROVIDER_VERSION} ; ressource omise, à créer hors Terraform (`bootstrap.sh` sait le faire) et à désigner par la variable `{var}` (son id réel)", a.name, a.options.iter().map(|(k, v)| format!("`{k}={v}`")).collect::<Vec<_>>().join(", "))));
                     continue;
                 }
                 if a.external {
@@ -180,7 +204,7 @@ pub fn emit(plan: &Plan, opts: &Options<'_>, diags: &mut Diagnostics) -> J {
                     continue;
                 }
                 let Some(resource) = addon_resource_type(&a.provider) else {
-                    diags.push(Diagnostic::warning("terraform-addon", format!("addon `{}` : pas de ressource Terraform pour `{}` dans le provider 2.2.0", a.name, a.provider)));
+                    diags.push(Diagnostic::warning("terraform-addon", format!("addon `{}` : pas de ressource Terraform pour `{}` dans le provider {PROVIDER_VERSION}", a.name, a.provider)));
                     continue;
                 };
                 if resource == "clevercloud_cellar" {
@@ -236,7 +260,7 @@ pub fn emit(plan: &Plan, opts: &Options<'_>, diags: &mut Diagnostics) -> J {
         resources.insert("clevercloud_docker".into(), J::Object(dockers));
     }
     json!({
-        "terraform": { "required_providers": { "clevercloud": { "source": "CleverCloud/clevercloud", "version": "~> 2.2" } } },
+        "terraform": { "required_providers": { "clevercloud": { "source": "CleverCloud/clevercloud", "version": PROVIDER_CONSTRAINT } } },
         "provider": { "clevercloud": { "organisation": "${var.organisation}" } },
         "variable": variables,
         "resource": resources,

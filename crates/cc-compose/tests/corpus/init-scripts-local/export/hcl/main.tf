@@ -1,6 +1,6 @@
 terraform {
   required_providers {
-    clevercloud = { source = "CleverCloud/clevercloud", version = "~> 2.2" }
+    clevercloud = { source = "CleverCloud/clevercloud", version = "~> 3.1" }
   }
 }
 
@@ -39,6 +39,7 @@ resource "clevercloud_postgresql" "db" {
 
 resource "clevercloud_docker" "db_init" {
   name               = "init-scripts-local-db-init"
+  tags               = ["compose-service=db-init", "compose-spec=44c4d252a8e51abc7433e559c5289d27"]
   region             = "par"
   smallest_flavor    = "XS"
   biggest_flavor     = "XS"
@@ -56,6 +57,7 @@ resource "clevercloud_docker" "db_init" {
 
 resource "clevercloud_docker" "api" {
   name               = "init-scripts-local-api"
+  tags               = ["compose-service=api", "compose-spec=44c4d252a8e51abc7433e559c5289d27"]
   region             = "par"
   smallest_flavor    = "XS"
   biggest_flavor     = "XS"

@@ -1,6 +1,6 @@
 terraform {
   required_providers {
-    clevercloud = { source = "CleverCloud/clevercloud", version = "~> 2.2" }
+    clevercloud = { source = "CleverCloud/clevercloud", version = "~> 3.1" }
   }
 }
 
@@ -26,6 +26,7 @@ resource "clevercloud_networkgroup" "default" {
 
 resource "clevercloud_docker" "app" {
   name               = "nginx-proxy-app"
+  tags               = ["compose-service=app", "compose-spec=da5189ef58842a94fc072d48ba2e55e6"]
   region             = "par"
   smallest_flavor    = "XS"
   biggest_flavor     = "XS"
@@ -45,6 +46,7 @@ resource "clevercloud_docker" "app" {
 
 resource "clevercloud_docker" "front" {
   name               = "nginx-proxy-front"
+  tags               = ["compose-service=front", "compose-spec=da5189ef58842a94fc072d48ba2e55e6"]
   region             = "par"
   smallest_flavor    = "XS"
   biggest_flavor     = "XS"

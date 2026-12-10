@@ -1,6 +1,6 @@
 terraform {
   required_providers {
-    clevercloud = { source = "CleverCloud/clevercloud", version = "~> 2.2" }
+    clevercloud = { source = "CleverCloud/clevercloud", version = "~> 3.1" }
   }
 }
 
@@ -48,6 +48,7 @@ resource "clevercloud_cellar_bucket" "files_vikunja_files" {
 
 resource "clevercloud_docker" "vikunja" {
   name               = "cellar-vikunja"
+  tags               = ["compose-service=vikunja", "compose-spec=69a56c6d4bb8e54a150822a30e3bf3b2"]
   region             = "par"
   smallest_flavor    = "XS"
   biggest_flavor     = "XS"

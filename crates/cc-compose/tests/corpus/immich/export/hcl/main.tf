@@ -1,6 +1,6 @@
 terraform {
   required_providers {
-    clevercloud = { source = "CleverCloud/clevercloud", version = "~> 2.2" }
+    clevercloud = { source = "CleverCloud/clevercloud", version = "~> 3.1" }
   }
 }
 
@@ -26,6 +26,7 @@ resource "clevercloud_networkgroup" "default" {
 
 resource "clevercloud_docker" "redis" {
   name               = "immich-redis"
+  tags               = ["compose-service=redis", "compose-spec=9c4e555a4763a27270cdeeefe61bd634"]
   region             = "par"
   smallest_flavor    = "XS"
   biggest_flavor     = "XS"
@@ -45,6 +46,7 @@ resource "clevercloud_docker" "redis" {
 
 resource "clevercloud_docker" "database" {
   name               = "immich-database"
+  tags               = ["compose-service=database", "compose-spec=9c4e555a4763a27270cdeeefe61bd634"]
   region             = "par"
   smallest_flavor    = "XS"
   biggest_flavor     = "XS"
@@ -70,6 +72,7 @@ resource "clevercloud_docker" "database" {
 
 resource "clevercloud_docker" "immich_server" {
   name               = "immich-immich-server"
+  tags               = ["compose-service=immich-server", "compose-spec=9c4e555a4763a27270cdeeefe61bd634"]
   region             = "par"
   smallest_flavor    = "XS"
   biggest_flavor     = "XS"
@@ -99,6 +102,7 @@ resource "clevercloud_docker" "immich_server" {
 
 resource "clevercloud_docker" "immich_machine_learning" {
   name               = "immich-immich-machine-learning"
+  tags               = ["compose-service=immich-machine-learning", "compose-spec=9c4e555a4763a27270cdeeefe61bd634"]
   region             = "par"
   smallest_flavor    = "XS"
   biggest_flavor     = "XS"

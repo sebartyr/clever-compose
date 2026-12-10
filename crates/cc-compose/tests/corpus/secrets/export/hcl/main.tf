@@ -1,6 +1,6 @@
 terraform {
   required_providers {
-    clevercloud = { source = "CleverCloud/clevercloud", version = "~> 2.2" }
+    clevercloud = { source = "CleverCloud/clevercloud", version = "~> 3.1" }
   }
 }
 
@@ -32,6 +32,7 @@ resource "clevercloud_networkgroup" "default" {
 
 resource "clevercloud_docker" "app" {
   name               = "secrets-app"
+  tags               = ["compose-service=app", "compose-spec=69b84dbca4ba8bebc96faaaea68b4416"]
   region             = "par"
   smallest_flavor    = "XS"
   biggest_flavor     = "XS"
