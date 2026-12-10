@@ -93,6 +93,34 @@ Les consommateurs du corpus (WordPress) se connectent sans intervention.
 
 *Décidé :*
 
+- **Export aligné sur le provider Terraform 3.1.0** (10/12/2026, depuis
+  2.2.0 ; schéma régénéré, contrainte `~> 3.1`, `terraform validate` du
+  corpus en JSON et HCL contre 3.1.0). Relu dans les sources de la v3.1.0 :
+  `deployment` inchangé pour nous (le 3.0.0 lit le HEAD seulement sans
+  `commit`, on pose toujours `refs/heads/clever-compose/<service>` ;
+  `repository` exige un schéma, `https://` ou `file://` déjà) ; un addon
+  membre d'un groupe y est enfin inscrit avec son **id réel** (2b64e31 :
+  en 2.2.0, `addon_xxx`, donc sans peer, sans écart visible au plan : les
+  exports d'addons privés appliqués avec 2.x sont à réappliquer en 3.1) ;
+  `environment` refuse désormais les variables portées par un attribut
+  (`ReservedEnvironment`), ce que l'émetteur respectait déjà (`dockerfile`,
+  `registry_*`). Nouveautés reprises : `tags` sur les applications, avec
+  `compose-service=` et `compose-spec=` **sans `compose-project=`**
+  (décision du propriétaire : ce tag marque une application de `up`, `down`
+  laisse donc toujours celles de Terraform à `terraform destroy`) ; les
+  addons restent sans `tags` (non gérés). Manque constaté :
+  `dependencies` refuse `elasticsearch_xxx` en 3.1.0 (préfixe absent de
+  `ServiceRegExp`, refus dès que l'id est connu, donc au plan suivant la
+  création ; corrigé sur `master` du provider par 072ff1c, non publié) :
+  avertissement `terraform-dependency-es`. Restent : lifetime Task,
+  redirections UDP, options d'addon (DocumentDB). Dépendances mises à jour
+  le même jour (Cargo : `cargo update`, jsonschema 0.65, base64 0.23,
+  getrandom 0.4, git2 0.21, oci-client 0.18, zip 9, rusty-s3 0.12 — taille
+  d'objet facultative, une taille inconnue fait repousser l'asset —,
+  quick-xml 0.42, hickory-proto 0.26 dans le shim, stub DNS porté et
+  couvert par deux tests ; npm dans les plages, `npm audit` à zéro).
+  Laissés : saphyr 0.0.12 (vendorisé et patché), reqwest 0.12 (celui
+  d'`oauth10a`), vite 8, TypeScript 7, `@clevercloud/components` 28.
 - **Le dépôt de l'application garde son historique** (14/10/2026, demande
   du propriétaire : « j'aimerais qu'on reparte du dépôt git s'il existe
   pour empiler les commits », cadrée par « terraform c'est surtout pour

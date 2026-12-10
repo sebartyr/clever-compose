@@ -23,7 +23,7 @@ indexmap = { version = "2", features = ["serde"] }
 saphyr = "0.0.12"
 saphyr-parser = "0.0.12"
 thiserror = "2"
-jsonschema = { version = "0.56", default-features = false }
+jsonschema = { version = "0.65", default-features = false }
 sha2 = "0.11"
 
 # Profil dédié au shim : binaire statique musl, minimal, sans unwinding.

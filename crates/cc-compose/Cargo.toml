@@ -15,18 +15,18 @@ name = "clever-compose"
 path = "src/main.rs"
 
 [dependencies]
-base64 = "0.22"
-getrandom = "0.3"
+base64 = "0.23"
+getrandom = "0.4"
 # La même version que celle d'oauth10a (client signé du SDK) ; appels
 # OAuth non signés de la danse (`auth.rs`).
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-webpki-roots"] }
 cc-compose-model.workspace = true
 clevercloud-sdk = "1.0.1"
-git2 = { version = "0.20", default-features = false, features = ["https", "vendored-libgit2", "vendored-openssl"] }
+git2 = { version = "0.21", default-features = false, features = ["https", "vendored-libgit2", "vendored-openssl"] }
 globset = "0.4"
 indexmap.workspace = true
 jsonschema.workspace = true
-oci-client = { version = "0.17", default-features = false, features = ["rustls-tls"] }
+oci-client = { version = "0.18", default-features = false, features = ["rustls-tls"] }
 saphyr.workspace = true
 saphyr-parser.workspace = true
 serde.workspace = true
@@ -41,11 +41,11 @@ axum = { version = "0.8", features = ["json", "multipart"], optional = true }
 tokio-stream = { version = "0.1", optional = true }
 rust-embed = { version = "8", features = ["include-exclude"], optional = true }
 mime_guess = { version = "2", optional = true }
-zip = { version = "2", default-features = false, features = ["deflate"], optional = true }
+zip = { version = "9", default-features = false, features = ["deflate"], optional = true }
 tar = "0.4"
 flate2 = "1"
-rusty-s3 = "0.10"
-quick-xml = "0.37"
+rusty-s3 = "0.12"
+quick-xml = "0.42"
 
 # Trois binaires possibles :
 #   cargo build --release                                   CLI + API + interface (npm requis au build)

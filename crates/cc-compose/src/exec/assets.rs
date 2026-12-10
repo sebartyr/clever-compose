@@ -141,7 +141,9 @@ impl Cellar {
         Ok(Some(resp.bytes().await.map_err(|e| e.to_string())?.to_vec()))
     }
 
-    pub async fn list(&self, prefix: &str) -> Result<Vec<(String, u64)>, String> {
+    /// Clés sous `prefix` avec leur taille (absente si le serveur ne la
+    /// donne pas : rusty-s3 0.12).
+    pub async fn list(&self, prefix: &str) -> Result<Vec<(String, Option<u64>)>, String> {
         let mut out = Vec::new();
         let mut token: Option<String> = None;
         loop {
@@ -293,7 +295,7 @@ pub async fn sync(owner: &str, plan: &Plan, project_dir: &Path, opts: &super::re
     if !cellar.bucket_exists().await? {
         return Err(format!("assets : le bucket `{}` n'existe pas sur {} (créez-le dans l'addon Cellar)", cellar.bucket_name(), cellar.host()));
     }
-    let existing: std::collections::BTreeMap<String, u64> = cellar.list(&pre).await?.into_iter().collect();
+    let existing: std::collections::BTreeMap<String, Option<u64>> = cellar.list(&pre).await?.into_iter().collect();
     let previous: Option<Manifest> = cellar.get(&format!("{pre}manifest.json")).await?.and_then(|b| serde_json::from_slice(&b).ok());
     let mut manifest = Manifest { project: plan.project.clone(), spec_hash: plan.spec_hash.clone(), uploaded_at: super::inspect::rfc3339(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs()), files: Vec::new() };
     let mut wanted: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
@@ -304,7 +306,7 @@ pub async fn sync(owner: &str, plan: &Plan, project_dir: &Path, opts: &super::re
         let key = format!("{pre}files/{rel}");
         wanted.insert(key.clone());
         // Même taille et même empreinte que dans le manifeste en place : sauté.
-        let unchanged = existing.get(&key).is_some_and(|s| *s == bytes.len() as u64) && previous.as_ref().and_then(|m| m.files.iter().find(|f| f.path == rel)).is_some_and(|f| f.sha256 == sha);
+        let unchanged = existing.get(&key).is_some_and(|s| *s == Some(bytes.len() as u64)) && previous.as_ref().and_then(|m| m.files.iter().find(|f| f.path == rel)).is_some_and(|f| f.sha256 == sha);
         manifest.files.push(ManifestFile { path: rel, size: bytes.len() as u64, sha256: sha });
         if !unchanged {
             to_push.push((key, bytes));

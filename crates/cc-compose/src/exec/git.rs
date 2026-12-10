@@ -100,7 +100,7 @@ pub fn build(dir: &FsPath, files: &[File], parent: Option<Oid>) -> Result<Built,
             uid: 0,
             gid: 0,
             file_size: f.content.len() as u32,
-            id: Oid::zero(),
+            id: Oid::ZERO_SHA1,
             flags: 0,
             flags_extended: 0,
             path: f.path.clone().into_bytes(),
@@ -218,7 +218,7 @@ pub fn write_branch(project_dir: &FsPath, service: &str, files: &[File]) -> Resu
     let refname = format!("refs/heads/clever-compose/{service}");
     let tree_id = build_tree(&repo, files)?;
     let parent = repo.find_reference(&refname).ok().and_then(|r| r.target()).and_then(|oid| repo.find_commit(oid).ok());
-    let origin = repo.find_remote("origin").ok().and_then(|r| r.url().map(str::to_string));
+    let origin = repo.find_remote("origin").ok().and_then(|r| r.url().ok().map(|u| u.to_string()));
     if let Some(p) = &parent {
         if p.tree_id() == tree_id {
             return Ok((Built::Unchanged(p.id()), origin));

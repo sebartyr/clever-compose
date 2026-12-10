@@ -19,7 +19,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
-use hickory_proto::op::{Message, MessageType, ResponseCode};
+use hickory_proto::op::{Message, OpCode, ResponseCode};
 use hickory_proto::rr::rdata::CNAME;
 use hickory_proto::rr::{Name, RData, Record};
 use tokio::net::UdpSocket;
@@ -141,7 +141,7 @@ impl Stub {
 
     async fn handle(&self, data: &[u8]) -> Option<Vec<u8>> {
         let query = Message::from_vec(data).ok()?;
-        let Some(q) = query.queries().first() else {
+        let Some(q) = query.queries.first() else {
             return self.forward(data).await;
         };
         let asked = q.name().to_lowercase();
@@ -150,23 +150,24 @@ impl Stub {
         };
         // Même question, sur le FQDN, en amont.
         let mut upstream_q = query.clone();
-        upstream_q.queries_mut()[0].set_name(fqdn.clone());
+        upstream_q.queries[0].set_name(fqdn.clone());
         let raw = self.forward(&upstream_q.to_vec().ok()?).await;
-        let mut reply = Message::new();
-        reply.set_id(query.id()).set_message_type(MessageType::Response).set_recursion_desired(query.recursion_desired()).set_recursion_available(true);
+        let mut reply = Message::response(query.metadata.id, OpCode::Query);
+        reply.metadata.recursion_desired = query.metadata.recursion_desired;
+        reply.metadata.recursion_available = true;
         reply.add_query(q.clone());
         match raw.and_then(|r| Message::from_vec(&r).ok()) {
             Some(up) => {
-                reply.set_response_code(if up.response_code() == ResponseCode::NXDomain { ResponseCode::NoError } else { up.response_code() });
+                reply.metadata.response_code = if up.metadata.response_code == ResponseCode::NXDomain { ResponseCode::NoError } else { up.metadata.response_code };
                 // CNAME alias -> fqdn, TTL du premier enregistrement amont.
-                let ttl = up.answers().first().map(|r| r.ttl()).unwrap_or(30);
+                let ttl = up.answers.first().map(|r| r.ttl).unwrap_or(30);
                 reply.add_answer(Record::from_rdata(q.name().clone(), ttl, RData::CNAME(CNAME(fqdn.clone()))));
-                for r in up.answers() {
+                for r in &up.answers {
                     reply.add_answer(r.clone());
                 }
             }
             None => {
-                reply.set_response_code(ResponseCode::ServFail);
+                reply.metadata.response_code = ResponseCode::ServFail;
             }
         }
         reply.to_vec().ok()
@@ -182,5 +183,70 @@ mod tests {
         let n = parse_name("app_9e640c6b-ef85-4d78-9b42-2ecf30463806.m.ng_43874858-aadd-4704-8da4-b44e5851ac2b.cc-ng.cloud").unwrap();
         assert_eq!(n.to_ascii(), "app_9e640c6b-ef85-4d78-9b42-2ecf30463806.m.ng_43874858-aadd-4704-8da4-b44e5851ac2b.cc-ng.cloud.");
         assert!(parse_name("app").is_some());
+    }
+
+    /// Amont factice : répond une fois à la question reçue, avec `rcode` et,
+    /// s'il est `NoError`, un A de TTL 42 sur le nom demandé.
+    async fn fake_upstream(rcode: ResponseCode) -> (SocketAddr, tokio::task::JoinHandle<Name>) {
+        use hickory_proto::rr::rdata::A;
+        let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = sock.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            let mut buf = vec![0u8; 4096];
+            let (n, from) = sock.recv_from(&mut buf).await.unwrap();
+            let q = Message::from_vec(&buf[..n]).unwrap();
+            let asked = q.queries[0].name().clone();
+            let mut r = Message::response(q.metadata.id, OpCode::Query);
+            r.metadata.response_code = rcode;
+            r.add_query(q.queries[0].clone());
+            if rcode == ResponseCode::NoError {
+                r.add_answer(Record::from_rdata(asked.clone(), 42, RData::A(A(Ipv4Addr::new(10, 0, 0, 7)))));
+            }
+            sock.send_to(&r.to_vec().unwrap(), from).await.unwrap();
+            asked
+        });
+        (addr, task)
+    }
+
+    fn question(name: &Name) -> Vec<u8> {
+        use hickory_proto::op::{MessageType, Query};
+        use hickory_proto::rr::RecordType;
+        let mut m = Message::new(0x1234, MessageType::Query, OpCode::Query);
+        m.metadata.recursion_desired = true;
+        m.add_query(Query::query(name.clone(), RecordType::A));
+        m.to_vec().unwrap()
+    }
+
+    /// Nom de la table : question relayée sur le FQDN, réponse = CNAME
+    /// alias → FQDN (TTL amont) puis les enregistrements amont ; en-tête
+    /// repris de la question.
+    #[tokio::test(flavor = "current_thread")]
+    async fn alias_is_answered_with_a_cname_and_the_upstream_records() {
+        let (alias, fqdn) = (parse_name("db").unwrap(), parse_name("app_x.m.ng_y.cc-ng.cloud").unwrap());
+        let (addr, upstream) = fake_upstream(ResponseCode::NoError).await;
+        let stub = Stub { table: HashMap::from([(alias.clone(), fqdn.clone())]), upstream: vec![addr] };
+        let reply = Message::from_vec(&stub.handle(&question(&alias)).await.unwrap()).unwrap();
+        assert_eq!(upstream.await.unwrap(), fqdn);
+        assert_eq!(reply.metadata.id, 0x1234);
+        assert!(reply.metadata.recursion_desired && reply.metadata.recursion_available);
+        assert_eq!(reply.metadata.response_code, ResponseCode::NoError);
+        assert_eq!(reply.queries[0].name(), &alias);
+        assert_eq!(reply.answers.len(), 2);
+        assert_eq!((&reply.answers[0].name, reply.answers[0].ttl), (&alias, 42));
+        assert_eq!(&reply.answers[0].data, &RData::CNAME(CNAME(fqdn.clone())));
+        assert_eq!(&reply.answers[1].name, &fqdn);
+    }
+
+    /// NXDOMAIN amont (peer pas encore joint) : NoError avec le seul CNAME
+    /// (TTL 30), pour que le résolveur ne mette pas le nom en cache négatif.
+    #[tokio::test(flavor = "current_thread")]
+    async fn upstream_nxdomain_becomes_an_empty_noerror() {
+        let (alias, fqdn) = (parse_name("db").unwrap(), parse_name("app_x.m.ng_y.cc-ng.cloud").unwrap());
+        let (addr, _upstream) = fake_upstream(ResponseCode::NXDomain).await;
+        let stub = Stub { table: HashMap::from([(alias.clone(), fqdn)]), upstream: vec![addr] };
+        let reply = Message::from_vec(&stub.handle(&question(&alias)).await.unwrap()).unwrap();
+        assert_eq!(reply.metadata.response_code, ResponseCode::NoError);
+        assert_eq!(reply.answers.len(), 1);
+        assert_eq!(reply.answers[0].ttl, 30);
     }
 }

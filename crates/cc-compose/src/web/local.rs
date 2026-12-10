@@ -204,7 +204,9 @@ fn extract_zip(bytes: &[u8], target: &Path) -> Result<(), String> {
     for i in 0..z.len() {
         budget.entry()?;
         let f = z.by_index(i).map_err(|e| format!("zip : {e}"))?;
-        let Some(path) = safe_join(target, f.name()) else { continue };
+        // Nom non UTF-8 : refusé par zip 9 plutôt que deviné.
+        let name = f.name().map_err(|e| format!("zip : {e}"))?.into_owned();
+        let Some(path) = safe_join(target, &name) else { continue };
         if f.is_dir() {
             std::fs::create_dir_all(&path).map_err(|e| e.to_string())?;
             continue;
