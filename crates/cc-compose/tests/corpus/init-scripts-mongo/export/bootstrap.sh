@@ -13,11 +13,11 @@ NG_default="$(clever ng get 'init-scripts-mongo-default' -o "$ORG" -F json | jq 
 
 # Addons managés (facturés selon le plan)
 clever addon create 'mongodb-addon' 'init-scripts-mongo-mongo' --plan 'xs_sml' --region 'par' --addon-version '4.0.3' -o "$ORG"
-ADDON_mongo="$(clever addon list -o "$ORG" -F json | jq -r '.[] | select(.name == "init-scripts-mongo-mongo") | .addonId')"
-ADDON_REAL_mongo="$(clever addon list -o "$ORG" -F json | jq -r '.[] | select(.name == "init-scripts-mongo-mongo") | .realId')"
+ADDON_mongo="$(clever addon list -o "$ORG" -F json | jq -r --arg n 'init-scripts-mongo-mongo' '.[] | select(.name == $n) | .addonId')"
+ADDON_REAL_mongo="$(clever addon list -o "$ORG" -F json | jq -r --arg n 'init-scripts-mongo-mongo' '.[] | select(.name == $n) | .realId')"
 clever addon create 'redis-addon' 'init-scripts-mongo-cache' --plan 's_mono' --region 'par' --addon-version '8.10.1' -o "$ORG"
-ADDON_cache="$(clever addon list -o "$ORG" -F json | jq -r '.[] | select(.name == "init-scripts-mongo-cache") | .addonId')"
-ADDON_REAL_cache="$(clever addon list -o "$ORG" -F json | jq -r '.[] | select(.name == "init-scripts-mongo-cache") | .realId')"
+ADDON_cache="$(clever addon list -o "$ORG" -F json | jq -r --arg n 'init-scripts-mongo-cache' '.[] | select(.name == $n) | .addonId')"
+ADDON_REAL_cache="$(clever addon list -o "$ORG" -F json | jq -r --arg n 'init-scripts-mongo-cache' '.[] | select(.name == $n) | .realId')"
 
 # Applications, créées sans déploiement
 APP_mongo_init="$(clever create -t docker 'init-scripts-mongo-mongo-init' -o "$ORG" -r 'par' --task '' -F json | jq -r .id)"

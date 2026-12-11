@@ -13,10 +13,10 @@ NG_default="$(clever ng get 'cellar-default' -o "$ORG" -F json | jq -r .id)"
 
 # Addons managés (facturés selon le plan)
 clever addon create 'postgresql-addon' 'cellar-db' --plan 'xxs_sml' --region 'par' --addon-version '18' -o "$ORG"
-ADDON_db="$(clever addon list -o "$ORG" -F json | jq -r '.[] | select(.name == "cellar-db") | .addonId')"
-ADDON_REAL_db="$(clever addon list -o "$ORG" -F json | jq -r '.[] | select(.name == "cellar-db") | .realId')"
+ADDON_db="$(clever addon list -o "$ORG" -F json | jq -r --arg n 'cellar-db' '.[] | select(.name == $n) | .addonId')"
+ADDON_REAL_db="$(clever addon list -o "$ORG" -F json | jq -r --arg n 'cellar-db' '.[] | select(.name == $n) | .realId')"
 clever addon create 'cellar-addon' 'cellar-files' --plan 'S' --region 'par' -o "$ORG"
-ADDON_files="$(clever addon list -o "$ORG" -F json | jq -r '.[] | select(.name == "cellar-files") | .addonId')"
+ADDON_files="$(clever addon list -o "$ORG" -F json | jq -r --arg n 'cellar-files' '.[] | select(.name == $n) | .addonId')"
 eval "$(clever addon env "$ADDON_files" -o "$ORG" -F shell)"
 s3cmd --host "$CELLAR_ADDON_HOST" --host-bucket "$CELLAR_ADDON_HOST" --access_key "$CELLAR_ADDON_KEY_ID" --secret_key "$CELLAR_ADDON_KEY_SECRET" mb 's3://vikunja-files' || true  # existant : sans effet
 

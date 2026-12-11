@@ -13,8 +13,8 @@ NG_default="$(clever ng get 'documentdb-default' -o "$ORG" -F json | jq -r .id)"
 
 # Addons managés (facturés selon le plan)
 clever addon create 'postgresql-addon' 'documentdb-mongo' --plan 'xxs_sml' --region 'par' --addon-version '17' --option 'documentdb=true' -o "$ORG"
-ADDON_mongo="$(clever addon list -o "$ORG" -F json | jq -r '.[] | select(.name == "documentdb-mongo") | .addonId')"
-ADDON_REAL_mongo="$(clever addon list -o "$ORG" -F json | jq -r '.[] | select(.name == "documentdb-mongo") | .realId')"
+ADDON_mongo="$(clever addon list -o "$ORG" -F json | jq -r --arg n 'documentdb-mongo' '.[] | select(.name == $n) | .addonId')"
+ADDON_REAL_mongo="$(clever addon list -o "$ORG" -F json | jq -r --arg n 'documentdb-mongo' '.[] | select(.name == $n) | .realId')"
 
 # Applications, créées sans déploiement
 APP_mongo_init="$(clever create -t docker 'documentdb-mongo-init' -o "$ORG" -r 'par' --task '' -F json | jq -r .id)"

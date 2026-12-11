@@ -13,8 +13,8 @@ NG_default="$(clever ng get 'wordpress-addon-default' -o "$ORG" -F json | jq -r 
 
 # Addons managés (facturés selon le plan)
 clever addon create 'mysql-addon' 'wordpress-addon-db' --plan 'xxs_sml' --region 'par' --addon-version '8.4' -o "$ORG"
-ADDON_db="$(clever addon list -o "$ORG" -F json | jq -r '.[] | select(.name == "wordpress-addon-db") | .addonId')"
-ADDON_REAL_db="$(clever addon list -o "$ORG" -F json | jq -r '.[] | select(.name == "wordpress-addon-db") | .realId')"
+ADDON_db="$(clever addon list -o "$ORG" -F json | jq -r --arg n 'wordpress-addon-db' '.[] | select(.name == $n) | .addonId')"
+ADDON_REAL_db="$(clever addon list -o "$ORG" -F json | jq -r --arg n 'wordpress-addon-db' '.[] | select(.name == $n) | .realId')"
 
 # Applications, créées sans déploiement
 APP_wordpress="$(clever create -t docker 'wordpress-addon-wordpress' -o "$ORG" -r 'par' -F json | jq -r .id)"

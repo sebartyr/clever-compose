@@ -5,6 +5,7 @@
 set -euo pipefail
 ORG="${CLEVER_COMPOSE_ORG:?organisation Clever Cloud requise (orga_xxx ou user_xxx)}"
 cd "$(dirname "$0")"
+cc_read_file() { local v; v="$(cat -- "$2" && printf .)"; printf -v "$1" '%s' "${v%.}"; }
 
 # Network groups (un par réseau Compose)
 clever features enable ng >/dev/null 2>&1 || true
@@ -23,7 +24,8 @@ clever ng link "$APP_app" 'secrets-default' -o "$ORG"
 
 # Variables d'environnement (les FQDN des membres sont connus dès la création)
 clever env set --app "$APP_app" 'CLEVER_COMPOSE_SECRET_API_TOKEN' "${API_TOKEN:?variable API_TOKEN requise pour le secret api_token}"
-clever env set --app "$APP_app" 'CLEVER_COMPOSE_SECRET_DB_PASSWORD' "$(cat '../db_password.txt')"
+cc_read_file CC_SECRET_1 '../db_password.txt'
+clever env set --app "$APP_app" 'CLEVER_COMPOSE_SECRET_DB_PASSWORD' "${CC_SECRET_1}"
 clever env set --app "$APP_app" 'DB_PASSWORD_FILE' '/run/secrets/db_password'
 
 # Déploiements, dans l'ordre topologique (dépôts synthétiques exportés)

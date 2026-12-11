@@ -1,5 +1,6 @@
 //! Émetteur Terraform : `main.tf.json`, syntaxe JSON native de Terraform,
-//! sans règle d'échappement HCL à gérer, validable par `terraform validate`.
+//! validable par `terraform validate`. Ses chaînes sont des templates : tout
+//! texte venu du compose passe par [`lit`] (`${` → `$${`, `%{` → `%%{`).
 //! Noms de ressources et d'attributs : `data/terraform-provider-schema.json`
 //! (provider [`PROVIDER_VERSION`]), relus ici et non mémorisés.
 //!
@@ -60,7 +61,7 @@ pub fn emit(plan: &Plan, opts: &Options<'_>, diags: &mut Diagnostics) -> J {
     variables.insert("organisation".into(), json!({ "type": "string", "description": "Organisation Clever Cloud (orga_xxx ou user_xxx)", "sensitive": true }));
     let mut repository = json!({ "type": "string", "description": "Dépôt git qui porte les branches clever-compose/<service> (écrites par `clever-compose export --branches`) : URL distante, ou `file:///chemin/local` (ouvert sur place par le provider)" });
     if let Some(url) = &opts.repository {
-        repository["default"] = json!(url);
+        repository["default"] = json!(lit(url));
     }
     variables.insert("repository".into(), repository);
     let mut networkgroups = Map::new();
@@ -71,7 +72,7 @@ pub fn emit(plan: &Plan, opts: &Options<'_>, diags: &mut Diagnostics) -> J {
         match r {
             Resource::NetworkGroup(ng) => {
                 check_attrs(&schema, "clevercloud_networkgroup", &["name", "tags"], diags);
-                networkgroups.insert(ident(&ng.network), json!({ "name": ng.name, "tags": ng.tags }));
+                networkgroups.insert(ident(&ng.network), json!({ "name": lit(&ng.name), "tags": ng.tags.iter().map(|t| lit(t)).collect::<Vec<_>>() }));
             }
             Resource::App(app) => {
                 if app.kind == AppKind::Task {
@@ -79,18 +80,18 @@ pub fn emit(plan: &Plan, opts: &Options<'_>, diags: &mut Diagnostics) -> J {
                 }
                 check_attrs(&schema, "clevercloud_docker", &["name", "region", "smallest_flavor", "biggest_flavor", "min_instance_count", "max_instance_count", "environment", "networkgroups", "redirection", "vhosts", "dockerfile", "tags"], diags);
                 let mut res = Map::new();
-                res.insert("name".into(), json!(app.name));
+                res.insert("name".into(), json!(lit(&app.name)));
                 // Sans `compose-project=` : voir l'en-tête (propriété de `down`).
-                let tags: Vec<&String> = app.tags.iter().filter(|t| !t.starts_with("compose-project=")).collect();
+                let tags: Vec<String> = app.tags.iter().filter(|t| !t.starts_with("compose-project=")).map(|t| lit(t)).collect();
                 res.insert("tags".into(), json!(tags));
-                res.insert("region".into(), json!(app.region));
-                res.insert("smallest_flavor".into(), json!(app.scaling.min_flavor));
-                res.insert("biggest_flavor".into(), json!(app.scaling.max_flavor));
+                res.insert("region".into(), json!(lit(&app.region)));
+                res.insert("smallest_flavor".into(), json!(lit(&app.scaling.min_flavor)));
+                res.insert("biggest_flavor".into(), json!(lit(&app.scaling.max_flavor)));
                 res.insert("min_instance_count".into(), json!(app.scaling.min_instances));
                 res.insert("max_instance_count".into(), json!(app.scaling.max_instances));
                 if let Some(f) = &app.scaling.build_flavor {
                     check_attrs(&schema, "clevercloud_docker", &["build_flavor"], diags);
-                    res.insert("build_flavor".into(), json!(f));
+                    res.insert("build_flavor".into(), json!(lit(f)));
                 }
                 if let Source::Context { .. } = &app.source {
                     res.insert("dockerfile".into(), json!(crate::plan::sources::CONTEXT_DOCKERFILE));
@@ -101,15 +102,15 @@ pub fn emit(plan: &Plan, opts: &Options<'_>, diags: &mut Diagnostics) -> J {
                     check_attrs(&schema, "clevercloud_docker", &["registry_url", "registry_user", "registry_password"], diags);
                     let host = crate::plan::registry::registry_host(image);
                     let v = ident(&host);
-                    variables.entry(format!("registry_{v}_user")).or_insert(json!({ "type": "string", "sensitive": true, "description": format!("Utilisateur du registre {host}") }));
-                    variables.entry(format!("registry_{v}_password")).or_insert(json!({ "type": "string", "sensitive": true, "description": format!("Mot de passe du registre {host}") }));
-                    res.insert("registry_url".into(), json!(host));
+                    variables.entry(format!("registry_{v}_user")).or_insert(json!({ "type": "string", "sensitive": true, "description": lit(&format!("Utilisateur du registre {host}")) }));
+                    variables.entry(format!("registry_{v}_password")).or_insert(json!({ "type": "string", "sensitive": true, "description": lit(&format!("Mot de passe du registre {host}")) }));
+                    res.insert("registry_url".into(), json!(lit(&host)));
                     res.insert("registry_user".into(), json!(format!("${{var.registry_{v}_user}}")));
                     res.insert("registry_password".into(), json!(format!("${{var.registry_{v}_password}}")));
                 }
                 let mut env = Map::new();
                 for e in &app.env {
-                    env.insert(e.key.clone(), J::String(template(&e.value, plan, app, opts, &mut variables)));
+                    env.insert(lit(&e.key), J::String(template(&e.value, plan, app, opts, &mut variables)));
                 }
                 if !env.is_empty() {
                     res.insert("environment".into(), J::Object(env));
@@ -122,7 +123,7 @@ pub fn emit(plan: &Plan, opts: &Options<'_>, diags: &mut Diagnostics) -> J {
                             let net = m.group.0.strip_prefix("ng/")?;
                             Some(json!({
                                 "networkgroup_id": format!("${{clevercloud_networkgroup.{}.id}}", ident(net)),
-                                "fqdn": format!("{}.m.${{clevercloud_networkgroup.{}.id}}.cc-ng.cloud", app.service, ident(net)),
+                                "fqdn": format!("{}.m.${{clevercloud_networkgroup.{}.id}}.cc-ng.cloud", lit(&app.service), ident(net)),
                             }))
                         }
                         _ => None,
@@ -137,19 +138,19 @@ pub fn emit(plan: &Plan, opts: &Options<'_>, diags: &mut Diagnostics) -> J {
                 }).collect();
                 let mut tcp = redirs.iter().filter(|x| x.protocol == Protocol::Tcp);
                 if let Some(first) = tcp.next() {
-                    res.insert("redirection".into(), json!({ "namespace": first.namespace }));
+                    res.insert("redirection".into(), json!({ "namespace": lit(&first.namespace) }));
                 }
                 for u in redirs.iter().filter(|x| x.protocol == Protocol::Udp) {
                     diags.push(Diagnostic::warning("terraform-udp", format!("`{}` : la redirection UDP du port {} n'est pas exprimable avec le provider {PROVIDER_VERSION} (bloc `redirection` TCP seulement) ; à créer à la main", app.service, u.target_port)));
                 }
                 let vhosts: Vec<J> = plan.resources.iter().filter_map(|r| match r {
-                    Resource::Domain(d) if d.app == app.id => Some(json!({ "fqdn": d.fqdn })),
+                    Resource::Domain(d) if d.app == app.id => Some(json!({ "fqdn": lit(&d.fqdn) })),
                     _ => None,
                 }).collect();
                 if !vhosts.is_empty() {
                     res.insert("vhosts".into(), J::Array(vhosts));
                 }
-                res.insert("deployment".into(), json!({ "repository": "${var.repository}", "commit": format!("refs/heads/clever-compose/{}", app.service) }));
+                res.insert("deployment".into(), json!({ "repository": "${var.repository}", "commit": lit(&format!("refs/heads/clever-compose/{}", app.service)) }));
                 let deps: Vec<J> = app.depends_on.iter().filter_map(|d| d.0.strip_prefix("app/")).map(|s| json!(format!("clevercloud_docker.{}", ident(s)))).collect();
                 if !deps.is_empty() {
                     res.insert("depends_on".into(), J::Array(deps));
@@ -210,18 +211,18 @@ pub fn emit(plan: &Plan, opts: &Options<'_>, diags: &mut Diagnostics) -> J {
                 if resource == "clevercloud_cellar" {
                     // Pas de plan ni de version ; `region` est calculée.
                     check_attrs(&schema, resource, &["name"], diags);
-                    addon_resources.entry(resource.to_string()).or_insert_with(|| J::Object(Map::new())).as_object_mut().unwrap().insert(ident(&a.service), json!({ "name": a.name }));
+                    addon_resources.entry(resource.to_string()).or_insert_with(|| J::Object(Map::new())).as_object_mut().unwrap().insert(ident(&a.service), json!({ "name": lit(&a.name) }));
                     for b in &a.buckets {
                         check_attrs(&schema, "clevercloud_cellar_bucket", &["id", "cellar_id"], diags);
-                        addon_resources.entry("clevercloud_cellar_bucket".to_string()).or_insert_with(|| J::Object(Map::new())).as_object_mut().unwrap().insert(format!("{}_{}", ident(&a.service), ident(b)), json!({ "id": b, "cellar_id": format!("${{clevercloud_cellar.{}.id}}", ident(&a.service)) }));
+                        addon_resources.entry("clevercloud_cellar_bucket".to_string()).or_insert_with(|| J::Object(Map::new())).as_object_mut().unwrap().insert(format!("{}_{}", ident(&a.service), ident(b)), json!({ "id": lit(b), "cellar_id": format!("${{clevercloud_cellar.{}.id}}", ident(&a.service)) }));
                     }
                     continue;
                 }
                 let has_version = schema["provider_schemas"]["registry.terraform.io/clevercloud/clevercloud"]["resource_schemas"][resource]["block"]["attributes"].get("version").is_some();
                 check_attrs(&schema, resource, &["name", "plan", "region"], diags);
-                let mut body = json!({ "name": a.name, "plan": a.plan, "region": a.region });
+                let mut body = json!({ "name": lit(&a.name), "plan": lit(&a.plan), "region": lit(&a.region) });
                 if let (Some(v), true) = (&a.version, has_version) {
-                    body["version"] = json!(v);
+                    body["version"] = json!(lit(v));
                 }
                 // Addon privé : membre de ses groupes (même alias que les
                 // applications, validé par le provider contre `cc-ng.cloud`).
@@ -233,7 +234,7 @@ pub fn emit(plan: &Plan, opts: &Options<'_>, diags: &mut Diagnostics) -> J {
                             let net = m.group.0.strip_prefix("ng/")?;
                             Some(json!({
                                 "networkgroup_id": format!("${{clevercloud_networkgroup.{}.id}}", ident(net)),
-                                "fqdn": format!("{}.m.${{clevercloud_networkgroup.{}.id}}.cc-ng.cloud", a.service, ident(net)),
+                                "fqdn": format!("{}.m.${{clevercloud_networkgroup.{}.id}}.cc-ng.cloud", lit(&a.service), ident(net)),
                             }))
                         }
                         _ => None,
@@ -267,15 +268,61 @@ pub fn emit(plan: &Plan, opts: &Options<'_>, diags: &mut Diagnostics) -> J {
     })
 }
 
-/// Un template du plan en chaîne Terraform : littéraux échappés (`$` et
-/// `%` doublés), références interpolées.
+/// Littéral dans une chaîne Terraform (JSON comme HCL, mêmes règles) :
+/// seules les séquences `${` et `%{` s'échappent, en `$${` et `%%{` ; un `$`
+/// ou un `%` seul reste tel quel (`"pa$$word"` vaut `pa$$word`, vérifié
+/// avec `tofu console`). Toute chaîne venue du compose passe par là, sans
+/// quoi `${…}` y serait évalué au `terraform apply`.
+pub fn lit(s: &str) -> String {
+    s.replace("${", "$${").replace("%{", "%%{")
+}
+
+/// Contenu d'une chaîne HCL entre guillemets **dans** une interpolation
+/// (argument de `file()`) : échappements de chaîne puis de template.
+fn expr_string_body(s: &str) -> String {
+    let mut out = String::new();
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    lit(&out)
+}
+
+/// Ajoute une interpolation `${…}` derrière un littéral : un `$` final du
+/// littéral formerait avec elle l'échappement `$${`, il passe donc par une
+/// chaîne interne (`${"$"}`).
+fn push_interpolation(out: &mut String, chunk: &str) {
+    let run = out.len() - out.trim_end_matches('$').len();
+    if run > 0 && chunk.starts_with("${") {
+        out.truncate(out.len() - run);
+        out.push_str(&format!("${{\"{}\"}}", "$".repeat(run)));
+    }
+    out.push_str(chunk);
+}
+
+/// Un template du plan en chaîne Terraform : littéraux échappés ([`lit`]),
+/// références interpolées.
 fn template(t: &Template, plan: &Plan, app: &App, opts: &Options<'_>, variables: &mut Map<String, J>) -> String {
     let mut out = String::new();
+    // Littéraux consécutifs échappés ensemble : `a$` puis `{x}` échappés
+    // séparément formeraient `${x}`, évalué au `terraform apply`.
+    let mut pending = String::new();
     for seg in &t.0 {
+        let mut chunk = String::new();
         match seg {
-            Segment::Literal(s) => out.push_str(&s.replace('$', "$$").replace('%', "%%")),
+            Segment::Literal(s) => {
+                pending.push_str(s);
+                continue;
+            }
             Segment::Ref(Reference::MemberFqdn { member }) => match member_parts(plan, &member.0) {
-                Some((MemberKind::App, service, net)) => out.push_str(&format!("${{clevercloud_docker.{}.id}}.m.${{clevercloud_networkgroup.{}.id}}.cc-ng.cloud", ident(&service), ident(&net))),
+                Some((MemberKind::App, service, net)) => chunk.push_str(&format!("${{clevercloud_docker.{}.id}}.m.${{clevercloud_networkgroup.{}.id}}.cc-ng.cloud", ident(&service), ident(&net))),
                 // `.id` d'une ressource addon est son id réel (`postgresql_xxx`),
                 // celui que le membre porte.
                 Some((MemberKind::Addon, service, net)) => {
@@ -284,36 +331,39 @@ fn template(t: &Template, plan: &Plan, app: &App, opts: &Options<'_>, variables:
                         _ => None,
                     });
                     match addon {
-                        Some(a) if !a.options.is_empty() => out.push_str(&format!("${{var.{}}}.m.${{clevercloud_networkgroup.{}.id}}.cc-ng.cloud", external_addon_var(&service, variables), ident(&net))),
+                        Some(a) if !a.options.is_empty() => chunk.push_str(&format!("${{var.{}}}.m.${{clevercloud_networkgroup.{}.id}}.cc-ng.cloud", external_addon_var(&service, variables), ident(&net))),
                         Some(a) => match addon_resource_type(&a.provider) {
-                            Some(resource) => out.push_str(&format!("${{{resource}.{}.id}}.m.${{clevercloud_networkgroup.{}.id}}.cc-ng.cloud", ident(&service), ident(&net))),
-                            None => out.push_str(&format!("<{}>", member.0)),
+                            Some(resource) => chunk.push_str(&format!("${{{resource}.{}.id}}.m.${{clevercloud_networkgroup.{}.id}}.cc-ng.cloud", ident(&service), ident(&net))),
+                            None => chunk.push_str(&format!("<{}>", member.0)),
                         },
-                        None => out.push_str(&format!("<{}>", member.0)),
+                        None => chunk.push_str(&format!("<{}>", member.0)),
                     }
                 }
-                None => out.push_str(&format!("<{}>", member.0)),
+                None => chunk.push_str(&format!("<{}>", member.0)),
             },
             // Expansée par le shim au démarrage : reste littérale.
-            Segment::Ref(Reference::AddonEnv { var, .. }) => out.push_str(&format!("$${{{var}}}")),
+            Segment::Ref(Reference::AddonEnv { var, .. }) => chunk.push_str(&format!("$${{{var}}}")),
             Segment::Ref(Reference::Secret { name }) => {
                 let binding = app.secrets.iter().find(|s| &s.name == name);
                 match binding.map(|b| &b.source) {
                     Some(SecretSource::File { path }) => {
                         let abs = opts.project_dir.join(path.trim_start_matches("./"));
                         let rel = pathdiff(&abs, opts.out_dir);
-                        out.push_str(&format!("${{file(\"${{path.module}}/{rel}\")}}"));
+                        chunk.push_str(&format!("${{file(\"${{path.module}}/{}\")}}", expr_string_body(&rel)));
                     }
                     Some(SecretSource::Environment { var }) => {
                         let vname = format!("secret_{}", ident(&var.to_lowercase()));
-                        variables.entry(vname.clone()).or_insert(json!({ "type": "string", "sensitive": true, "description": format!("Valeur du secret `{name}` (variable d'environnement {var} au moment du up)") }));
-                        out.push_str(&format!("${{var.{vname}}}"));
+                        variables.entry(vname.clone()).or_insert(json!({ "type": "string", "sensitive": true, "description": lit(&format!("Valeur du secret `{name}` (variable d'environnement {var} au moment du up)")) }));
+                        chunk.push_str(&format!("${{var.{vname}}}"));
                     }
-                    None => out.push_str(&format!("<secret {name}>")),
+                    None => chunk.push_str(&lit(&format!("<secret {name}>"))),
                 }
             }
         }
+        out.push_str(&lit(&std::mem::take(&mut pending)));
+        push_interpolation(&mut out, &chunk);
     }
+    out.push_str(&lit(&pending));
     out
 }
 
@@ -344,14 +394,14 @@ fn addon_resource_type(provider: &str) -> Option<&'static str> {
 /// Variable portant l'id d'un addon existant, réutilisé par son nom.
 fn existing_addon_var(service: &str, name: &str, variables: &mut Map<String, J>) -> String {
     let var = format!("addon_{}_id", ident(service));
-    variables.entry(var.clone()).or_insert(json!({ "type": "string", "description": format!("Id de l'addon existant `{name}` (addon_xxx, `clever addon list -F json | jq '.[].addonId'`), réutilisé et jamais géré par Terraform") }));
+    variables.entry(var.clone()).or_insert(json!({ "type": "string", "description": lit(&format!("Id de l'addon existant `{name}` (addon_xxx, `clever addon list -F json | jq '.[].addonId'`), réutilisé et jamais géré par Terraform")) }));
     var
 }
 
 /// Variable portant l'id réel d'un addon créé hors Terraform.
 fn external_addon_var(service: &str, variables: &mut Map<String, J>) -> String {
     let name = format!("addon_{}_real_id", ident(service));
-    variables.entry(name.clone()).or_insert(json!({ "type": "string", "description": format!("Id réel de l'addon `{service}` créé hors Terraform (postgresql_xxx, `clever addon list -F json | jq '.[].realId'`) : ses options n'ont pas d'attribut dans le provider") }));
+    variables.entry(name.clone()).or_insert(json!({ "type": "string", "description": lit(&format!("Id réel de l'addon `{service}` créé hors Terraform (postgresql_xxx, `clever addon list -F json | jq '.[].realId'`) : ses options n'ont pas d'attribut dans le provider")) }));
     name
 }
 
@@ -366,5 +416,40 @@ fn check_attrs(schema: &J, resource: &str, attrs: &[&str], diags: &mut Diagnosti
         if block["attributes"].get(*a).is_none() && block["block_types"].get(*a).is_none() {
             diags.push(Diagnostic::error("terraform-schema", format!("attribut `{a}` absent de `{resource}` dans le schéma embarqué du provider : émetteur à mettre à jour")));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn literals_escape_only_template_sequences() {
+        // `tofu console` : "pa$$word" vaut `pa$$word`, "$${x}" vaut `${x}`.
+        assert_eq!(lit("pa$word 100% p%40ss"), "pa$word 100% p%40ss");
+        assert_eq!(lit("${HOME} %{if}"), "$${HOME} %%{if}");
+        assert_eq!(lit("$${x}"), "$$${x}");
+    }
+
+    #[test]
+    fn dollar_before_interpolation_goes_through_inner_string() {
+        let mut out = String::from("a$$");
+        push_interpolation(&mut out, "${var.x}");
+        assert_eq!(out, r#"a${"$$"}${var.x}"#);
+        // Variable d'addon laissée au shim (`$${…}`) : `$$${` vaut `$${`.
+        let mut out = String::from("a$");
+        push_interpolation(&mut out, "$${PG}");
+        assert_eq!(out, "a$$${PG}");
+    }
+
+    #[test]
+    fn file_argument_is_an_escaped_hcl_string() {
+        assert_eq!(expr_string_body(r#"../a "b"\${c}"#), r#"../a \"b\"\\$${c}"#);
+    }
+
+    #[test]
+    fn pathdiff_between_absolute_paths() {
+        assert_eq!(pathdiff(FsPath::new("/home/u/proj/db_pass.txt"), FsPath::new("/home/u/proj/out")), "../db_pass.txt");
+        assert_eq!(pathdiff(FsPath::new("/home/u/shared/k"), FsPath::new("/home/u/proj/out")), "../../shared/k");
     }
 }

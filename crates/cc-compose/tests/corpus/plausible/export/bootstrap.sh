@@ -13,8 +13,8 @@ NG_default="$(clever ng get 'plausible-default' -o "$ORG" -F json | jq -r .id)"
 
 # Addons managés (facturés selon le plan)
 clever addon create 'postgresql-addon' 'plausible-plausible_db' --plan 'xxs_sml' --region 'par' --addon-version '16' -o "$ORG"
-ADDON_plausible_db="$(clever addon list -o "$ORG" -F json | jq -r '.[] | select(.name == "plausible-plausible_db") | .addonId')"
-ADDON_REAL_plausible_db="$(clever addon list -o "$ORG" -F json | jq -r '.[] | select(.name == "plausible-plausible_db") | .realId')"
+ADDON_plausible_db="$(clever addon list -o "$ORG" -F json | jq -r --arg n 'plausible-plausible_db' '.[] | select(.name == $n) | .addonId')"
+ADDON_REAL_plausible_db="$(clever addon list -o "$ORG" -F json | jq -r --arg n 'plausible-plausible_db' '.[] | select(.name == $n) | .realId')"
 
 # Applications, créées sans déploiement
 APP_plausible_events_db="$(clever create -t docker 'plausible-plausible_events_db' -o "$ORG" -r 'par' -F json | jq -r .id)"
