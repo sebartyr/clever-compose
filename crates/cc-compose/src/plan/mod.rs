@@ -54,11 +54,16 @@ impl Context<'_> {
     /// Chemin affiché relativement au projet, pour des diagnostics portables.
     pub fn display(&self, path: &str) -> String {
         let prefix = self.project_dir.to_string_lossy().trim_end_matches('/').to_string();
-        match path.strip_prefix(&prefix) {
-            Some(rest) => format!(".{rest}"),
-            None => path.to_string(),
-        }
+        relative_to(path, &prefix).unwrap_or_else(|| path.to_string())
     }
+}
+
+/// `path` ramené à `prefix` (`./…`), seulement s'il est dedans : le préfixe
+/// doit finir sur une frontière de composant (`/home/u/app-config` n'est
+/// pas sous `/home/u/app`).
+fn relative_to(path: &str, prefix: &str) -> Option<String> {
+    let rest = path.strip_prefix(prefix)?;
+    (rest.is_empty() || rest.starts_with('/')).then(|| format!(".{rest}"))
 }
 
 /// Empreinte de la spécification traduite, les chemins absolus du poste
@@ -67,7 +72,7 @@ pub fn spec_hash(spec: &serde_json::Value, project_dir: &FsPath) -> String {
     use sha2::{Digest, Sha256};
     fn relativize(v: &serde_json::Value, prefix: &str) -> serde_json::Value {
         match v {
-            serde_json::Value::String(s) => serde_json::Value::String(match s.strip_prefix(prefix) { Some(rest) => format!(".{rest}"), None => s.clone() }),
+            serde_json::Value::String(s) => serde_json::Value::String(relative_to(s, prefix).unwrap_or_else(|| s.clone())),
             serde_json::Value::Array(a) => serde_json::Value::Array(a.iter().map(|x| relativize(x, prefix)).collect()),
             serde_json::Value::Object(m) => serde_json::Value::Object(m.iter().map(|(k, x)| (k.clone(), relativize(x, prefix))).collect()),
             other => other.clone(),
@@ -118,9 +123,16 @@ pub fn plan(project: &Project, ctx: &Context<'_>, diags: &mut Diagnostics) -> Op
     // pas d'éphémère demandé.
     let mut addons: env::Addons = IndexMap::new();
     let mut addon_infos: IndexMap<String, (addons::Recognized, addons::Declared)> = IndexMap::new();
+    // `x-clever` de chaque service, lu une fois : ses diagnostics sont
+    // rendus avec le service (ici pour un addon, plus bas pour une
+    // application), jamais perdus.
+    let mut service_x: IndexMap<String, (XClever, Diagnostics)> = IndexMap::new();
     for (name, s) in &project.services {
         let p = Path::root().child("services").child(name);
-        let x = XClever::service(s, &p, &mut Diagnostics::default());
+        let mut xd = Diagnostics::default();
+        let x = XClever::service(s, &p, &mut xd);
+        service_x.insert(name.clone(), (x, xd));
+        let x = &service_x[name].0;
         // `--allow-ephemeral` ne concerne que les volumes des services non
         // substituables ; seul `x-clever.ephemeral: true` garde une base en
         // conteneur.
@@ -165,6 +177,7 @@ pub fn plan(project: &Project, ctx: &Context<'_>, diags: &mut Diagnostics) -> Op
             private = false;
         }
         let declared = addons::declared(&rec, s);
+        diags.items.append(&mut service_x[name].1.items);
         addons.insert(name.clone(), env::AddonRef { provider: rec.provider, private, buckets: Vec::new() });
         addon_infos.insert(name.clone(), (rec, declared));
     }
@@ -235,7 +248,7 @@ pub fn plan(project: &Project, ctx: &Context<'_>, diags: &mut Diagnostics) -> Op
     for (name, (rec, declared)) in &addon_infos {
         let s = &project.services[name];
         let p = Path::root().child("services").child(name);
-        let x = XClever::service(s, &p, &mut Diagnostics::default());
+        let x = &service_x[name].0;
         let region = x.region.clone().or_else(|| project_x.region.clone()).unwrap_or_else(|| "par".into());
         let platform_provider = addons::platform_provider(rec.provider);
         let Some(provider) = catalog.providers.get(platform_provider) else {
@@ -356,6 +369,10 @@ pub fn plan(project: &Project, ctx: &Context<'_>, diags: &mut Diagnostics) -> Op
                 Some((image, script)) => match (initdb::hash(&scripts, ctx.project_dir), ctx.images.resolve(&image)) {
                     (Err(e), _) => diags.push(Diagnostic::error("addon-init-scripts", format!("`{name}` : {e}")).with_path(&p.child("volumes"))),
                     (_, Err(e)) => diags.push(Diagnostic::error("image-unresolved", format!("{name}-init : image `{image}` : {e}")).with_path(&p.child("volumes"))),
+                    // La tâche porte le nom `<addon>-init` (application
+                    // `<projet>-<addon>-init`) : un service du même nom
+                    // disparaîtrait du plan.
+                    _ if project.services.contains_key(&format!("{name}-init")) => diags.push(Diagnostic::error("addon-init-name-conflict", format!("`{name}` : la tâche qui rejoue ses scripts d'initialisation s'appelle `{name}-init`, comme un service du projet ; renommez ce service, ou retirez le montage de `/docker-entrypoint-initdb.d` et passez par `seed`")).with_path(&p.child("volumes"))),
                     (Ok(h), Ok(intr)) => {
                         diags.push(Diagnostic::warning("addon-init-task", format!("`{name}` : {} script(s) d'initialisation rejoués contre l'addon par la tâche `{name}-init` (une fois par contenu, table témoin `cc_compose_init`) : {}", scripts.len(), scripts.iter().map(|x| x.name.as_str()).collect::<Vec<_>>().join(", "))).with_path(&p.child("volumes")));
                         let mut t = initdb::task(&project.name, name, rec, version.as_deref(), &scripts, &h, &region, tags(&format!("{name}-init")), intr, image, script);
@@ -441,14 +458,15 @@ pub fn plan(project: &Project, ctx: &Context<'_>, diags: &mut Diagnostics) -> Op
 
     let mut ok = true;
     let mut apps: Vec<App> = Vec::new();
-    let init_task_of: IndexMap<String, String> = init_tasks.iter().map(|t| (t.service.trim_end_matches("-init").to_string(), t.service.clone())).collect();
+    let init_task_of: IndexMap<String, String> = init_tasks.iter().map(|t| (t.service.strip_suffix("-init").unwrap_or(&t.service).to_string(), t.service.clone())).collect();
     apps.extend(init_tasks);
     for (name, s) in &project.services {
         if addons.contains_key(name) {
             continue;
         }
         let p = Path::root().child("services").child(name);
-        let x = XClever::service(s, &p, diags);
+        let (x, xd) = service_x.swap_remove(name).unwrap_or_default();
+        diags.items.extend(xd.items);
         let is_task = tasks.contains(name) || x.task == Some(true);
         match plan_service(project, name, s, &p, &x, &project_x, is_task, ctx, &memberships, &addons, &addon_infos, &addon_plans, diags) {
             Some((app, redirections)) => {
@@ -756,6 +774,9 @@ fn plan_service(
     // Secrets : une variable par secret, le fichier écrit par le shim.
     let mut secrets: Vec<SecretBinding> = Vec::new();
     let mut shim_secrets: Vec<cc_compose_model::shim::SecretFile> = Vec::new();
+    // Variable de chaque secret : deux noms qui s'y ramènent (`db-password`,
+    // `db_password`) se partageraient une seule valeur.
+    let mut secret_vars: IndexMap<String, String> = IndexMap::new();
     for (i, sm) in s.secrets.iter().enumerate() {
         let sp = p.child("secrets").index(i);
         let Some(def) = project.secrets.get(&sm.source) else {
@@ -783,7 +804,17 @@ fn plan_service(
             diags.push(Diagnostic::error("secret-invalid", format!("le secret `{}` n'a ni `file` ni `environment`", sm.source)).with_path(&Path::root().child("secrets").child(&sm.source)));
             continue;
         };
-        let env_name = format!("CLEVER_COMPOSE_SECRET_{}", sm.source.to_ascii_uppercase().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect::<String>());
+        let env_name = secret_env_name(&sm.source);
+        match secret_vars.get(&env_name) {
+            Some(other) if *other != sm.source => {
+                diags.push(Diagnostic::error("secret-name-collision", format!("les secrets `{other}` et `{}` donnent la même variable `{env_name}` (caractères non alphanumériques ramenés à `_`, casse ignorée) : le shim écrirait la même valeur dans les deux fichiers ; renommez l'un des deux", sm.source)).with_path(&sp));
+                continue;
+            }
+            Some(_) => {}
+            None => {
+                secret_vars.insert(env_name.clone(), sm.source.clone());
+            }
+        }
         let target = match &sm.target {
             Some(t) if t.starts_with('/') => t.clone(),
             Some(t) => format!("/run/secrets/{t}"),
@@ -889,6 +920,11 @@ fn plan_service(
         tags: Vec::new(),
         run: RunWhere::Platform,
     }, redirections))
+}
+
+/// Variable d'environnement qui porte la valeur d'un secret, lue par le shim.
+fn secret_env_name(source: &str) -> String {
+    format!("CLEVER_COMPOSE_SECRET_{}", source.to_ascii_uppercase().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect::<String>())
 }
 
 /// Ports publiés qui ne sont pas le port HTTP : une redirection chacun. Le
@@ -998,15 +1034,24 @@ fn correlate_strict(key: &str, value: &str, infos: &IndexMap<String, (addons::Re
     if k.contains("USER") || k.contains("LOGIN") {
         return hinted(Role::User);
     }
-    if k.contains("DATABASE") || k.contains("DBNAME") || k.contains("DB_NAME") || k.ends_with("_DB") || k.contains("_NAME") || k == "DB" {
+    // Le nom de base doit être désigné comme tel : `DATABASE_CLIENT=postgres`
+    // ou `APP_NAME=wordpress` ne sont pas des noms de base.
+    // `…NAME` vaut nom de base dans une clé de base (`GITEA__DATABASE__NAME`,
+    // `AUTHENTIK_POSTGRESQL__NAME`), pas ailleurs (`APP_NAME`, `DB_HOSTNAME`).
+    let db_context = ["DB", "DATABASE", "POSTGRES", "MYSQL", "MARIADB", "MONGO", "SQL"].iter().any(|w| k.contains(w));
+    let db_name = k.ends_with("NAME") && db_context && !k.contains("HOST") && !k.contains("SERVER");
+    if k == "DB" || k.ends_with("_DB") || k.ends_with("DATABASE") || db_name || k.contains("DBNAME") || k.contains("DB_NAME") {
         return hinted(Role::Database);
     }
     if k.contains("PORT") {
         return hinted(Role::Port);
     }
-    let mut roles: Vec<Role> = matches.iter().map(|(_, r)| *r).collect();
-    roles.dedup();
-    if roles.len() == 1 { unique(matches) } else { Ok(None) }
+    // Sans indice dans la clé, seule une égalité avec un mot de passe vaut
+    // lien : un nom d'utilisateur ou de base (`postgres`, `wordpress`, ou la
+    // valeur par défaut de l'image) se retrouve trop souvent par hasard dans
+    // une variable de configuration.
+    let passwords: Vec<(String, Role)> = matches.iter().filter(|(_, r)| *r == Role::Password).cloned().collect();
+    if passwords.len() == matches.len() { unique(passwords) } else { Ok(None) }
 }
 
 /// Ports connus comme non HTTP, pour deviner le mode du port plateforme
@@ -1035,11 +1080,22 @@ fn platform_port(name: &str, s: &Service, x: &XClever, intr: &ImageIntrinsics, p
             diags.push(Diagnostic::warning("worker", format!("`{name}` n'expose aucun port : traité comme un worker, le shim répondra au contrôle de santé sur 8080")).with_path(p));
             PlatformPort::Health { ready_port: None }
         }
+        // Le déployeur sonde 8080 en HTTP : un service non HTTP qui tient
+        // lui-même 8080 empêche le répondeur de santé du shim d'y écouter,
+        // et le déploiement échoue.
+        (Some(&PLATFORM_HTTP_PORT), Some("tcp")) => {
+            diags.push(Diagnostic::error("port-8080-not-http", format!("`{name}` : le port {PLATFORM_HTTP_PORT} est déclaré non HTTP (`x-clever.protocol: tcp`), or c'est le port que le déployeur sonde en HTTP et où le shim répond au contrôle de santé ; les deux ne peuvent pas l'occuper. Faites écouter le service sur un autre port (et publiez-le), ou retirez `x-clever.protocol: tcp` s'il sert du HTTP")).with_path(&p.child("x-clever").child("protocol")));
+            PlatformPort::Health { ready_port: Some(PLATFORM_HTTP_PORT) }
+        }
         (Some(port), Some("tcp")) => PlatformPort::Health { ready_port: Some(*port) },
         (Some(port), Some("http")) => forward(*port),
         (Some(port), _) => {
             if NON_HTTP_PORTS.contains(port) || s.ports.is_empty() && intr.exposed_ports.iter().any(|e| NON_HTTP_PORTS.contains(e)) {
-                diags.push(Diagnostic::warning("port-assumed-tcp", format!("`{name}` : le port {port} est supposé non HTTP ; le shim répondra au contrôle de santé sur 8080 dès qu'il écoute. `x-clever.protocol: http` s'il l'est")).with_path(p));
+                if *port == PLATFORM_HTTP_PORT {
+                    diags.push(Diagnostic::warning("port-8080-not-http", format!("`{name}` : le port {port} est supposé non HTTP (l'image expose aussi un port connu comme non HTTP), or c'est le port que le déployeur sonde en HTTP : le shim ne peut pas y répondre à sa place et le déploiement échouera si le service n'y sert pas du HTTP. `x-clever.protocol: http` s'il le sert, sinon faites-le écouter sur un autre port")).with_path(p));
+                } else {
+                    diags.push(Diagnostic::warning("port-assumed-tcp", format!("`{name}` : le port {port} est supposé non HTTP ; le shim répondra au contrôle de santé sur 8080 dès qu'il écoute. `x-clever.protocol: http` s'il l'est")).with_path(p));
+                }
                 PlatformPort::Health { ready_port: Some(*port) }
             } else {
                 if candidates.len() > 1 && s.ports.is_empty() {
@@ -1112,4 +1168,116 @@ fn topo_order(apps: &[App], diags: &mut Diagnostics) -> Option<Vec<String>> {
         }
     }
     Some(order)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Toute image résolue avec une configuration générique.
+    struct AnyImage;
+    impl ImageResolver for AnyImage {
+        fn resolve(&self, _image: &str) -> Result<ImageIntrinsics, String> {
+            Ok(ImageIntrinsics { entrypoint: vec![], cmd: vec!["sh".into()], user: None, workdir: None, exposed_ports: vec![] })
+        }
+    }
+
+    fn corpus(case: &str) -> std::path::PathBuf {
+        FsPath::new(env!("CARGO_MANIFEST_DIR")).join("tests/corpus").join(case)
+    }
+
+    fn run(project: serde_json::Value, dir: &FsPath) -> (Option<Plan>, Diagnostics) {
+        let project: Project = serde_json::from_value(project).unwrap();
+        let spec = serde_json::Value::Null;
+        let ctx = Context { images: &AnyImage, project_dir: dir, spec_json: &spec, allow_ephemeral: false, private_registries: &[], confined: false, build_flavor: None };
+        let mut diags = Diagnostics::default();
+        let plan = plan(&project, &ctx, &mut diags);
+        (plan, diags)
+    }
+
+    fn codes(d: &Diagnostics) -> Vec<&'static str> {
+        d.items.iter().map(|d| d.code).collect()
+    }
+
+    #[test]
+    fn display_respects_path_components() {
+        let spec = serde_json::Value::Null;
+        let ctx = Context { images: &AnyImage, project_dir: FsPath::new("/home/u/app"), spec_json: &spec, allow_ephemeral: false, private_registries: &[], confined: false, build_flavor: None };
+        assert_eq!(ctx.display("/home/u/app/nginx.conf"), "./nginx.conf");
+        assert_eq!(ctx.display("/home/u/app"), ".");
+        assert_eq!(ctx.display("/home/u/app-config/nginx.conf"), "/home/u/app-config/nginx.conf");
+        let a = spec_hash(&serde_json::json!({"f": "/home/u/app-config/x"}), FsPath::new("/home/u/app"));
+        let b = spec_hash(&serde_json::json!({"f": "/home/v/app-config/x"}), FsPath::new("/home/v/app"));
+        assert_ne!(a, b, "un chemin voisin n'est pas ramené au projet");
+    }
+
+    #[test]
+    fn secrets_with_colliding_variables_are_refused() {
+        let (plan, d) = run(
+            serde_json::json!({
+                "name": "p",
+                "secrets": { "db-password": { "environment": "A" }, "db_password": { "environment": "B" } },
+                "services": { "app": { "image": "busybox", "secrets": [{ "source": "db-password" }, { "source": "db_password" }] } }
+            }),
+            FsPath::new("/nonexistent"),
+        );
+        assert!(plan.is_none());
+        assert!(codes(&d).contains(&"secret-name-collision"), "{:?}", codes(&d));
+    }
+
+    #[test]
+    fn init_task_name_conflicting_with_a_service_is_refused() {
+        let dir = corpus("init-scripts");
+        let initdb = dir.join("initdb").to_string_lossy().to_string();
+        let (plan, d) = run(
+            serde_json::json!({
+                "name": "p",
+                "services": {
+                    "db": { "image": "postgres:16", "x-clever": { "version": "15" }, "environment": { "POSTGRES_PASSWORD": "x" }, "volumes": [{ "type": "bind", "source": initdb, "target": "/docker-entrypoint-initdb.d" }] },
+                    "db-init": { "image": "busybox" }
+                }
+            }),
+            &dir,
+        );
+        assert!(plan.is_none());
+        assert!(codes(&d).contains(&"addon-init-name-conflict"), "{:?}", codes(&d));
+    }
+
+    #[test]
+    fn invalid_x_clever_on_an_addon_service_is_reported() {
+        let (plan, d) = run(
+            serde_json::json!({
+                "name": "p",
+                "services": { "db": { "image": "postgres:16", "environment": { "POSTGRES_PASSWORD": "x" }, "x-clever": { "ephemral": true } } }
+            }),
+            FsPath::new("/nonexistent"),
+        );
+        assert!(plan.is_none());
+        assert_eq!(d.items.iter().filter(|d| d.code == "x-clever-invalid").count(), 1, "{:?}", codes(&d));
+        let (_, d) = run(serde_json::json!({ "name": "p", "services": { "db": { "image": "postgres:16", "x-clever": { "init": "locale" } } } }), FsPath::new("/nonexistent"));
+        assert!(codes(&d).contains(&"x-clever-invalid"), "{:?}", codes(&d));
+    }
+
+    #[test]
+    fn tcp_service_on_8080_is_refused() {
+        let (plan, d) = run(serde_json::json!({ "name": "p", "services": { "app": { "image": "busybox", "expose": ["8080"], "x-clever": { "protocol": "tcp" } } } }), FsPath::new("/nonexistent"));
+        assert!(plan.is_none());
+        assert!(codes(&d).contains(&"port-8080-not-http"), "{:?}", codes(&d));
+    }
+
+    #[test]
+    fn correlation_needs_a_meaningful_key() {
+        let rec = addons::recognize("postgres:16").unwrap();
+        let declared = addons::Declared { user: Some("postgres".into()), password: Some("s3cret".into()), database: Some("postgres".into()), root_password: None };
+        let infos: IndexMap<String, (addons::Recognized, addons::Declared)> = IndexMap::from([("db".to_string(), (rec, declared))]);
+        assert_eq!(correlate_strict("DATABASE_CLIENT", "postgres", &infos), Ok(None));
+        assert_eq!(correlate_strict("APP_NAME", "postgres", &infos), Ok(None));
+        assert_eq!(correlate_strict("DATABASE_NAME", "postgres", &infos), Ok(Some(("db".into(), addons::Role::Database))));
+        assert_eq!(correlate_strict("WORDPRESS_DB_NAME", "postgres", &infos), Ok(Some(("db".into(), addons::Role::Database))));
+        assert_eq!(correlate_strict("GITEA__DATABASE__NAME", "postgres", &infos), Ok(Some(("db".into(), addons::Role::Database))));
+        assert_eq!(correlate_strict("AUTHENTIK_POSTGRESQL__NAME", "postgres", &infos), Ok(Some(("db".into(), addons::Role::Database))));
+        assert_eq!(correlate_strict("DB_HOSTNAME", "postgres", &infos), Ok(None));
+        assert_eq!(correlate_strict("DB_USER", "postgres", &infos), Ok(Some(("db".into(), addons::Role::User))));
+        assert_eq!(correlate_strict("SECRET", "s3cret", &infos), Ok(Some(("db".into(), addons::Role::Password))));
+    }
 }

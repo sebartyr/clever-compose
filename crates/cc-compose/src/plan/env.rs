@@ -81,7 +81,10 @@ pub fn rewrite(key: &str, value: &str, consumer: &str, consumer_service: &Servic
         // Hôte d'une URL.
         if let Some(pos) = rest.find("://") {
             let (before, after) = rest.split_at(pos + 3);
-            let authority_end = after.find(['/', '?', '#']).unwrap_or(after.len());
+            // L'autorité ne déborde pas de l'URL : `postgres://db,postgres://…`
+            // ou `redis://cache --opt/x` désignent bien `db` et `cache`.
+            let url_end = url_len(after);
+            let authority_end = after[..url_end].find(['/', '?', '#']).unwrap_or(url_end);
             let authority = &after[..authority_end];
             let hostport = authority.rsplit('@').next().unwrap_or(authority);
             let host = hostport.split(':').next().unwrap_or(hostport);
@@ -103,13 +106,16 @@ pub fn rewrite(key: &str, value: &str, consumer: &str, consumer_service: &Servic
                         _ => None,
                     };
                     referenced.insert(service.clone());
-                    let url_end = pos + 3 + after.len();
-                    let url_start = literal.rfind(|c: char| c.is_whitespace() || c == ',' || c == ';').map(|i| i + 1).unwrap_or(0);
-                    let prefix_in_literal = literal[url_start..].to_string();
-                    let full = format!("{prefix_in_literal}{}", &rest[..url_end]);
-                    literal.truncate(url_start);
-                    let scheme = full.split("://").next().unwrap_or("");
-                    if let Some(served) = super::addons::served_scheme(provider, scheme) {
+                    // Bornes de l'URL dans la valeur : le schéma remonte sur
+                    // ses seuls caractères (`jdbc:postgresql` dans
+                    // `-Durl=jdbc:postgresql://…`), l'URL s'arrête à la
+                    // première espace, guillemet ou séparateur d'une autre
+                    // URL ; ce qui l'entoure est conservé.
+                    literal.push_str(&rest[..pos]);
+                    let url_start = scheme_start(&literal);
+                    let scheme = literal.split_off(url_start);
+                    let full = format!("{scheme}://{}", &after[..url_end]);
+                    if let Some(served) = super::addons::served_scheme(provider, &scheme) {
                         diags.push(Diagnostic::warning("addon-scheme", format!("`{key}` : `{scheme}://` devient `{served}://`, le schéma que l'addon `{service}` sert")).with_path(p));
                     }
                     if let Some(t) = super::addons::rebuild_url(&full, &service, provider, private_net.as_deref()) {
@@ -117,10 +123,14 @@ pub fn rewrite(key: &str, value: &str, consumer: &str, consumer_service: &Servic
                             segments.push(Segment::Literal(std::mem::take(&mut literal)));
                         }
                         segments.extend(t.0);
-                        rest = &rest[url_end..];
+                        rest = &after[url_end..];
                         continue;
                     }
-                    literal.push_str(&prefix_in_literal);
+                    literal.push_str(&scheme);
+                    literal.push_str("://");
+                    literal.push_str(authority);
+                    rest = &after[authority_end..];
+                    continue;
                 }
                 None => {}
             }
@@ -159,6 +169,14 @@ pub fn rewrite(key: &str, value: &str, consumer: &str, consumer_service: &Servic
                             segments.push(Segment::Literal(":".into()));
                             segments.push(pt);
                             rest = &rest[port_end..];
+                        } else if provider == "es-addon" {
+                            // Hôte public servi en HTTPS seul, sur 443 (comme
+                            // `rebuild_url`) : le port d'origine n'y répond pas.
+                            diags.push(Diagnostic::warning("addon-public-port", format!("`{key}` : `{token}{}` devient l'hôte public de l'addon `{service}`, qui ne sert que du HTTPS sur 443 : le port devient 443 ; l'application doit parler HTTPS (sinon retirez `x-clever.private: false` pour le joindre en HTTP par le network group, ou passez l'URL entière `{{{{{service}.uri}}}}` dans `x-clever.environment`)", &rest[..port_end])).with_path(p));
+                            segments.push(Segment::Literal(":443".into()));
+                            rest = &rest[port_end..];
+                        } else {
+                            diags.push(Diagnostic::warning("addon-public-port", format!("`{key}` : `{token}{}` devient l'hôte public de l'addon `{service}`, qui n'a pas de variable de port : le port d'origine est conservé et risque de ne pas répondre", &rest[..port_end])).with_path(p));
                         }
                     }
                     continue;
@@ -202,6 +220,30 @@ pub fn rewrite(key: &str, value: &str, consumer: &str, consumer_service: &Servic
         segments.push(Segment::Literal(String::new()));
     }
     Template(segments)
+}
+
+/// Début du schéma qui finit `s` : caractères de schéma (RFC 3986) et `:`
+/// pour les schémas composés (`jdbc:postgresql`).
+fn scheme_start(s: &str) -> usize {
+    s.char_indices().rev().find(|(_, c)| !(c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.' | ':'))).map(|(i, c)| i + c.len_utf8()).unwrap_or(0)
+}
+
+/// Longueur de l'URL qui commence `after` (après `://`) : jusqu'à une
+/// espace ou un guillemet, ou une `,`/`;` suivie d'une autre URL.
+fn url_len(after: &str) -> usize {
+    for (i, c) in after.char_indices() {
+        if c.is_whitespace() || c == '"' || c == '\'' {
+            return i;
+        }
+        if c == ',' || c == ';' {
+            let next = &after[i + 1..];
+            let word = &next[..next.find(char::is_whitespace).unwrap_or(next.len())];
+            if word.contains("://") {
+                return i;
+            }
+        }
+    }
+    after.len()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -350,4 +392,51 @@ pub fn override_template(value: &str, consumer: &str, consumer_service: &Service
 pub fn ng_var(provider: &str, suffix: &str) -> Option<String> {
     let host = super::addons::addon_var(provider, super::addons::Role::Host)?;
     Some(format!("{}_NG_{suffix}", host.strip_suffix("_HOST")?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeSet;
+
+    fn rewrite_with_public_addon(key: &str, value: &str, provider: &'static str) -> (String, Diagnostics) {
+        let project: Project = serde_json::from_value(serde_json::json!({ "name": "p", "services": { "app": { "image": "busybox" }, "db": { "image": "x" } } })).unwrap();
+        let addons: Addons = IndexMap::from([("db".to_string(), AddonRef { provider, private: false, buckets: Vec::new() })]);
+        let mut diags = Diagnostics::default();
+        let mut referenced = BTreeSet::new();
+        let t = rewrite(key, value, "app", &project.services["app"], &project, &Memberships::new(), &addons, &Path::root(), &mut diags, &mut referenced);
+        let shown = t
+            .0
+            .iter()
+            .map(|s| match s {
+                Segment::Literal(l) => l.clone(),
+                Segment::Ref(Reference::AddonEnv { var, .. }) => format!("${{{var}}}"),
+                other => format!("{other:?}"),
+            })
+            .collect::<String>();
+        (shown, diags)
+    }
+
+    #[test]
+    fn addon_url_keeps_surrounding_text() {
+        let (v, _) = rewrite_with_public_addon("JAVA_OPTS", "-Dspring.datasource.url=jdbc:postgresql://db:5432/app -Xmx512m", "postgresql-addon");
+        assert_eq!(v, "-Dspring.datasource.url=jdbc:postgresql://${POSTGRESQL_ADDON_USER}:${POSTGRESQL_ADDON_PASSWORD}@${POSTGRESQL_ADDON_HOST}:${POSTGRESQL_ADDON_PORT}/${POSTGRESQL_ADDON_DB} -Xmx512m");
+        let (v, d) = rewrite_with_public_addon("REDIS_ARGS", "--url redis://db:6379", "redis-addon");
+        assert_eq!(v, "--url redis://default:${REDIS_PASSWORD}@${REDIS_HOST}:${REDIS_PORT}");
+        assert!(d.items.iter().all(|d| d.code != "addon-scheme"));
+        let (v, _) = rewrite_with_public_addon("URLS", "postgres://u:p@db/a,postgres://u:p@other/b", "postgresql-addon");
+        assert_eq!(v, "postgres://${POSTGRESQL_ADDON_USER}:${POSTGRESQL_ADDON_PASSWORD}@${POSTGRESQL_ADDON_HOST}:${POSTGRESQL_ADDON_PORT}/${POSTGRESQL_ADDON_DB},postgres://u:p@other/b");
+        // Première URL sans chemin : l'autorité s'arrête à la virgule.
+        let (v, _) = rewrite_with_public_addon("URLS", "postgres://u:p@db,postgres://u:p@other/b", "postgresql-addon");
+        assert_eq!(v, "postgres://${POSTGRESQL_ADDON_USER}:${POSTGRESQL_ADDON_PASSWORD}@${POSTGRESQL_ADDON_HOST}:${POSTGRESQL_ADDON_PORT}/${POSTGRESQL_ADDON_DB},postgres://u:p@other/b");
+        let (v, _) = rewrite_with_public_addon("REDIS_ARGS", "--url redis://db --tls-dir /x", "redis-addon");
+        assert_eq!(v, "--url redis://default:${REDIS_PASSWORD}@${REDIS_HOST}:${REDIS_PORT} --tls-dir /x");
+    }
+
+    #[test]
+    fn public_es_host_port_goes_to_443() {
+        let (v, d) = rewrite_with_public_addon("ES_HOST", "db:9200", "es-addon");
+        assert_eq!(v, "${ES_ADDON_HOST}:443");
+        assert!(d.items.iter().any(|d| d.code == "addon-public-port"));
+    }
 }

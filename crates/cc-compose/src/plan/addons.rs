@@ -383,13 +383,20 @@ pub const NG_VERIFIED: &[&str] = &["postgresql-addon", "mysql-addon", "redis-add
 /// dans la région — dédié si l'addon doit être membre d'un network group
 /// (un plan partagé n'a pas d'instance, donc pas de peer).
 pub fn choose_plan<'a>(provider: &'a Provider, region: &str, wanted: Option<&str>, dedicated: bool) -> Result<&'a PlanInfo, String> {
+    let in_region = |p: &&PlanInfo| p.zones.is_empty() || p.zones.iter().any(|z| z == region);
     if let Some(w) = wanted {
-        return provider.plans.iter().find(|p| p.slug == w || p.name.eq_ignore_ascii_case(w)).ok_or_else(|| format!("plan `{w}` inconnu ; disponibles : {}", provider.plans.iter().map(|p| p.slug.as_str()).collect::<Vec<_>>().join(", ")));
+        let plan = provider.plans.iter().find(|p| p.slug == w || p.name.eq_ignore_ascii_case(w)).ok_or_else(|| format!("plan `{w}` inconnu ; disponibles : {}", provider.plans.iter().map(|p| p.slug.as_str()).collect::<Vec<_>>().join(", ")))?;
+        // Un plan explicite n'est pas servi partout : refusé ici plutôt qu'à
+        // la création de l'addon.
+        if !in_region(&plan) {
+            return Err(format!("plan `{}` non servi dans la région {region} (zones : {}) ; plans de {} dans {region} : {}", plan.slug, plan.zones.join(", "), provider.name, provider.plans.iter().filter(in_region).map(|p| p.slug.as_str()).collect::<Vec<_>>().join(", ")));
+        }
+        return Ok(plan);
     }
     provider
         .plans
         .iter()
-        .filter(|p| p.zones.is_empty() || p.zones.iter().any(|z| z == region))
+        .filter(in_region)
         .filter(|p| !dedicated || !is_shared(p))
         .min_by(|a, b| a.price.partial_cmp(&b.price).unwrap())
         .ok_or_else(|| format!("aucun plan{} de {} dans la région {region}", if dedicated { " dédié" } else { "" }, provider.name))
@@ -404,4 +411,19 @@ pub fn is_shared(plan: &PlanInfo) -> bool {
 /// Limite de connexions d'un plan, si le catalogue la donne.
 pub fn max_connections(plan: &PlanInfo) -> Option<u32> {
     plan.features.get("Max connection limit").and_then(|v| v.trim().parse().ok())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn explicit_plan_must_be_served_in_the_region() {
+        let pg = &catalog().providers["postgresql-addon"];
+        let dev = pg.plans.iter().find(|p| p.slug == "dev").expect("plan dev au catalogue");
+        assert!(!dev.zones.is_empty());
+        let elsewhere = ["rbx", "scw", "sgp", "wsw", "syd", "gov"].into_iter().find(|z| !dev.zones.iter().any(|d| d == z)).unwrap();
+        assert!(choose_plan(pg, elsewhere, Some("dev"), false).is_err());
+        assert_eq!(choose_plan(pg, &dev.zones[0], Some("dev"), false).unwrap().slug, "dev");
+    }
 }
