@@ -253,6 +253,10 @@ pub trait Platform: Send + Sync {
     fn update_scaling(&self, app: &str, scaling: &Scaling) -> impl Future<Output = PResult<()>> + Send;
     fn get_tags(&self, app: &str) -> impl Future<Output = PResult<Vec<String>>> + Send;
     fn set_tags(&self, app: &str, tags: &[String]) -> impl Future<Output = PResult<()>> + Send;
+    /// Tags d'un addon (`addon_xxx`), même route que pour une application
+    /// (`…/addons/{id}/tags`, cc-api `SelfAddonsAPI`/`OrganisationAddonsAPI`).
+    fn get_addon_tags(&self, addon: &str) -> impl Future<Output = PResult<Vec<String>>> + Send;
+    fn set_addon_tags(&self, addon: &str, tags: &[String]) -> impl Future<Output = PResult<()>> + Send;
     fn get_env(&self, app: &str) -> impl Future<Output = PResult<Vec<EnvVar>>> + Send;
     fn set_env(&self, app: &str, env: &[EnvVar]) -> impl Future<Output = PResult<()>> + Send;
     fn list_ngs(&self) -> impl Future<Output = PResult<Vec<NgInfo>>> + Send;
@@ -378,6 +382,27 @@ impl Api {
         format!("{}/applications/{app}", self.owner_path())
     }
 
+    fn addon_path(&self, addon: &str) -> String {
+        format!("{}/addons/{addon}", self.owner_path())
+    }
+
+    /// Tags de la ressource `path` (application ou addon) amenés à `tags`.
+    /// Un tag à la fois (`PUT`/`DELETE …/tags/{tag}`, Axo) : le `PUT` de la
+    /// liste n'existe que sur l'ancienne route des organisations, pas sur
+    /// `/v2/self` (405 constaté le 16/09/2026). Les ajouts passent dans
+    /// l'ordre de `tags` (`compose-project=` d'abord) : un échec en route
+    /// laisse au moins la marque du projet si elle est passée.
+    async fn put_tags(&self, path: &str, tags: &[String]) -> PResult<()> {
+        let current: Vec<String> = self.client.get(&format!("{path}/tags")).await.map_err(|e| Self::e("tags", e))?;
+        for t in tags.iter().filter(|t| !current.contains(t)) {
+            self.send(reqwest::Method::PUT, &format!("{path}/tags/{}", urlencode(t)), None).await?;
+        }
+        for t in current.iter().filter(|t| !tags.contains(t)) {
+            self.send(reqwest::Method::DELETE, &format!("{path}/tags/{}", urlencode(t)), None).await?;
+        }
+        Ok(())
+    }
+
     fn e(op: &str, err: impl std::fmt::Display) -> String {
         format!("API {op} : {err}")
     }
@@ -493,17 +518,15 @@ impl Platform for Api {
     }
 
     async fn set_tags(&self, app: &str, tags: &[String]) -> PResult<()> {
-        // Un tag à la fois (`PUT`/`DELETE …/tags/{tag}`, Axo) : le `PUT` de
-        // la liste n'existe que sur l'ancienne route des organisations, pas
-        // sur `/v2/self` (405 constaté le 16/09/2026).
-        let current = self.get_tags(app).await?;
-        for t in tags.iter().filter(|t| !current.contains(t)) {
-            self.send(reqwest::Method::PUT, &format!("{}/tags/{}", self.app_path(app), urlencode(t)), None).await?;
-        }
-        for t in current.iter().filter(|t| !tags.contains(t)) {
-            self.send(reqwest::Method::DELETE, &format!("{}/tags/{}", self.app_path(app), urlencode(t)), None).await?;
-        }
-        Ok(())
+        self.put_tags(&self.app_path(app), tags).await
+    }
+
+    async fn get_addon_tags(&self, addon: &str) -> PResult<Vec<String>> {
+        self.client.get(&format!("{}/tags", self.addon_path(addon))).await.map_err(|e| Self::e("tags d'addon", e))
+    }
+
+    async fn set_addon_tags(&self, addon: &str, tags: &[String]) -> PResult<()> {
+        self.put_tags(&self.addon_path(addon), tags).await
     }
 
     async fn get_env(&self, app: &str) -> PResult<Vec<EnvVar>> {
@@ -526,10 +549,20 @@ impl Platform for Api {
     async fn create_ng(&self, label: &str, tags: &[String]) -> PResult<NgInfo> {
         let url = format!("{}/v4/networkgroups/organisations/{}/networkgroups", self.base(), self.owner);
         let body = json!({ "ownerId": self.owner, "label": label, "description": format!("clever-compose : {label}"), "tags": tags });
-        // La création répond sans corps : on relit la liste.
+        // La création répond sans corps et le groupe apparaît de façon
+        // asynchrone : on relit la liste jusqu'à le voir. Le label n'est pas
+        // unique (un homonyme étranger peut exister, c'est même le cas où
+        // `up` crée) : seul un groupe absent avant le POST, au même label
+        // et portant nos tags, est le nôtre.
+        let before: Vec<String> = self.list_ngs().await?.into_iter().map(|n| n.id).collect();
         self.send(reqwest::Method::POST, &url, Some(&body)).await?;
-        let all = self.list_ngs().await?;
-        all.into_iter().find(|n| n.label == label).ok_or_else(|| "network group créé mais introuvable".to_string())
+        for _ in 0..15 {
+            if let Some(ng) = pick_created_ng(&before, self.list_ngs().await?, label, tags)? {
+                return Ok(ng);
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        }
+        Err(format!("network group `{label}` créé mais introuvable après 30 s (aucun groupe neuf à ce label portant les tags {})", tags.join(", ")))
     }
 
     async fn link_member(&self, ng: &str, member: &str, kind: &str) -> PResult<()> {
@@ -646,5 +679,52 @@ impl Platform for Api {
             Credentials::Bearer { token } => ("token".into(), token.clone()),
             Credentials::Basic { username, password } => (username.clone(), password.clone()),
         }
+    }
+}
+
+/// Le groupe tout juste créé parmi `all` : au label `label`, portant tous
+/// `tags`, et absent de `before` (relevé avant la création). `None` s'il
+/// n'est pas encore visible ; plusieurs candidats sont une erreur (création
+/// concurrente), personne ne tranche à la place de l'utilisateur.
+fn pick_created_ng(before: &[String], all: Vec<NgInfo>, label: &str, tags: &[String]) -> PResult<Option<NgInfo>> {
+    let mut found: Vec<NgInfo> = all.into_iter().filter(|n| n.label == label && !before.contains(&n.id) && tags.iter().all(|t| n.tags.contains(t))).collect();
+    match found.len() {
+        0 => Ok(None),
+        1 => Ok(found.pop()),
+        _ => Err(format!("{} network groups `{label}` neufs portent les tags {} : {} ; création concurrente ? supprimez les doublons avant de continuer", found.len(), tags.join(", "), found.iter().map(|n| n.id.as_str()).collect::<Vec<_>>().join(", "))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ng(id: &str, label: &str, tags: &[&str]) -> NgInfo {
+        NgInfo { id: id.into(), label: label.into(), tags: tags.iter().map(|t| t.to_string()).collect(), members: Vec::new() }
+    }
+
+    #[test]
+    fn created_ng_is_the_new_tagged_one_not_a_foreign_namesake() {
+        let tags = vec!["compose-project=proj".to_string()];
+        // Homonyme manuel sans tag, listé en premier, et groupe d'un autre
+        // projet au même label : aucun n'est le nôtre.
+        let all = vec![ng("ng_manual", "proj-default", &[]), ng("ng_other", "proj-default", &["compose-project=other"]), ng("ng_new", "proj-default", &["compose-project=proj", "compose-network=default"])];
+        let picked = pick_created_ng(&["ng_manual".into(), "ng_other".into()], all, "proj-default", &tags).unwrap();
+        assert_eq!(picked.unwrap().id, "ng_new");
+    }
+
+    #[test]
+    fn created_ng_not_yet_visible_is_none_and_preexisting_is_ignored() {
+        let tags = vec!["compose-project=proj".to_string()];
+        // Un groupe tagué déjà là avant le POST n'est pas celui qu'on crée.
+        let all = vec![ng("ng_old", "proj-default", &["compose-project=proj"])];
+        assert!(pick_created_ng(&["ng_old".into()], all, "proj-default", &tags).unwrap().is_none());
+    }
+
+    #[test]
+    fn two_new_candidates_are_refused() {
+        let tags = vec!["compose-project=proj".to_string()];
+        let all = vec![ng("a", "proj-default", &["compose-project=proj"]), ng("b", "proj-default", &["compose-project=proj"])];
+        assert!(pick_created_ng(&[], all, "proj-default", &tags).is_err());
     }
 }

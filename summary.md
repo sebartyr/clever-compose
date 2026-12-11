@@ -415,6 +415,10 @@ Les consommateurs du corpus (WordPress) se connectent sans intervention.
   network groups par préfixe `<projet>-` **et** tag `compose-project=`,
   addons par préfixe et fournisseur connu (pas de tags sur les addons),
   supprimés seulement avec `--yes`. Conforme au « pas d'état local » de §7.
+  **Corrigé le 11/12/2026** : les addons ont des tags (`…/addons/{id}/tags`,
+  vérifié dans Axo) ; `up` pose `compose-project=` à la création (sauf
+  Cellar `external`) et `down` ne supprime que les addons tagués : le
+  préfixe seul faisait supprimer `web-api-db` par `-p web down --yes`.
 - Latence du proxy / hôte direct (§6.4) : **décision du propriétaire
   (13/09/2026) : on ne propose pas l'hôte direct.** Un addon se joint soit par
   son hôte public (variables injectées par le lien), soit via le network group

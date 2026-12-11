@@ -37,12 +37,21 @@ pub async fn run_task<P: Platform>(app: &App, state: &State, platform: &P, proje
     let script = generated.iter().find(|g| g.target == "/cc-init.sh").ok_or_else(|| format!("tâche {} : pas de script d'exécution", app.name))?;
     std::fs::write(&runner, &script.content).map_err(|e| e.to_string())?;
 
-    let mut cmd = if docker_usable() {
+    // Sous-processus (sonde Docker, client, restauration de plusieurs
+    // minutes) hors du runtime : un worker du serveur ne reste pas bloqué
+    // et la ligne de progression avance.
+    let docker = tokio::task::spawn_blocking(docker_usable).await.unwrap_or(false);
+    let mut cmd = if docker {
         log(&format!("tâche {} : exécution locale avec Docker ({image})", app.name));
         let mut c = Command::new("docker");
         c.args(["run", "--rm", "-i"]);
+        // `-e NOM` seul : Docker reprend la valeur dans son propre
+        // environnement. Les identifiants d'addon ne passent pas sur la
+        // ligne de commande, lisible par tout utilisateur du poste
+        // (`ps`, /proc/<pid>/cmdline).
         for (k, v) in &env {
-            c.arg("-e").arg(format!("{k}={v}"));
+            c.arg("-e").arg(k);
+            c.env(k, v);
         }
         c.arg("-v").arg(format!("{}:/cc-init:ro", work.join("cc-init").display()));
         c.arg("-v").arg(format!("{}:/cc-init.sh:ro", runner.display()));
@@ -63,8 +72,10 @@ pub async fn run_task<P: Platform>(app: &App, state: &State, platform: &P, proje
         }
         c
     };
-    let status = cmd.stdin(Stdio::null()).stdout(Stdio::inherit()).stderr(Stdio::inherit()).status().map_err(|e| format!("tâche {} : {e}", app.name))?;
+    cmd.stdin(Stdio::null()).stdout(Stdio::inherit()).stderr(Stdio::inherit());
+    let status = tokio::task::spawn_blocking(move || cmd.status()).await;
     let _ = std::fs::remove_dir_all(&work);
+    let status = status.map_err(|e| format!("tâche {} : {e}", app.name))?.map_err(|e| format!("tâche {} : {e}", app.name))?;
     if !status.success() {
         return Err(format!("tâche {} : échec local ({status})", app.name));
     }
