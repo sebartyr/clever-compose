@@ -54,6 +54,8 @@ fn template(t: &Template, plan: &Plan, app: &App, opts: &Options<'_>, pre: &mut 
     let mut out = String::new();
     for seg in &t.0 {
         match seg {
+            // Valeur expansée par le shim : `$` doublés (`$$` → `$`).
+            Segment::Literal(s) if t.expanded_by_shim() => out.push_str(&sq(&cc_compose_model::shim::escape_expansion(s))),
             Segment::Literal(s) => out.push_str(&sq(s)),
             Segment::Ref(Reference::MemberFqdn { member }) => match member_parts(plan, &member.0) {
                 Some((MemberKind::App, service, net)) => out.push_str(&format!("\"${{APP_{}}}.m.${{NG_{}}}.cc-ng.cloud\"", ident(&service), ident(&net))),
@@ -69,8 +71,15 @@ fn template(t: &Template, plan: &Plan, app: &App, opts: &Options<'_>, pre: &mut 
                     let rel = super::terraform::pathdiff(&abs, opts.out_dir);
                     *counter += 1;
                     pre.push(format!("cc_read_file CC_SECRET_{counter} {}", sq(&rel)));
-                    out.push_str(&format!("\"${{CC_SECRET_{counter}}}\""));
+                    // Valeur expansée par le shim : `$` doublés, comme `resolve`.
+                    if t.expanded_by_shim() {
+                        out.push_str(&format!("\"${{CC_SECRET_{counter}//\\$/\\$\\$}}\""));
+                    } else {
+                        out.push_str(&format!("\"${{CC_SECRET_{counter}}}\""));
+                    }
                 }
+                // `set -u` arrête le script si la variable manque.
+                Some(SecretSource::Environment { var }) if is_shell_name(var) && t.expanded_by_shim() => out.push_str(&format!("\"${{{var}//\\$/\\$\\$}}\"")),
                 Some(SecretSource::Environment { var }) if is_shell_name(var) => out.push_str(&format!("\"${{{var}:?variable {var} requise pour le secret {}}}\"", safe_word(name))),
                 Some(SecretSource::Environment { var }) => {
                     diags.push(Diagnostic::error("script-secret-variable", format!("`{}` : le secret `{name}` vient de la variable {var:?}, qui n'est pas un nom de variable shell ([A-Za-z_][A-Za-z0-9_]*) ; bootstrap.sh ne peut pas la lire sans risque", app.service)));

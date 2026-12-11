@@ -314,9 +314,15 @@ fn template(t: &Template, plan: &Plan, app: &App, opts: &Options<'_>, variables:
     // Littéraux consécutifs échappés ensemble : `a$` puis `{x}` échappés
     // séparément formeraient `${x}`, évalué au `terraform apply`.
     let mut pending = String::new();
+    // Valeur expansée par le shim : `$` doublés (`$$` → `$`), comme `resolve`.
+    let shim = t.expanded_by_shim();
     for seg in &t.0 {
         let mut chunk = String::new();
         match seg {
+            Segment::Literal(s) if shim => {
+                pending.push_str(&cc_compose_model::shim::escape_expansion(s));
+                continue;
+            }
             Segment::Literal(s) => {
                 pending.push_str(s);
                 continue;
@@ -349,12 +355,13 @@ fn template(t: &Template, plan: &Plan, app: &App, opts: &Options<'_>, variables:
                     Some(SecretSource::File { path }) => {
                         let abs = opts.project_dir.join(path.trim_start_matches("./"));
                         let rel = pathdiff(&abs, opts.out_dir);
-                        chunk.push_str(&format!("${{file(\"${{path.module}}/{}\")}}", expr_string_body(&rel)));
+                        let file = format!("file(\"${{path.module}}/{}\")", expr_string_body(&rel));
+                        chunk.push_str(&if shim { format!("${{replace({file}, \"$\", \"$$\")}}") } else { format!("${{{file}}}") });
                     }
                     Some(SecretSource::Environment { var }) => {
                         let vname = format!("secret_{}", ident(&var.to_lowercase()));
                         variables.entry(vname.clone()).or_insert(json!({ "type": "string", "sensitive": true, "description": lit(&format!("Valeur du secret `{name}` (variable d'environnement {var} au moment du up)")) }));
-                        chunk.push_str(&format!("${{var.{vname}}}"));
+                        chunk.push_str(&if shim { format!("${{replace(var.{vname}, \"$\", \"$$\")}}") } else { format!("${{var.{vname}}}") });
                     }
                     None => chunk.push_str(&lit(&format!("<secret {name}>"))),
                 }

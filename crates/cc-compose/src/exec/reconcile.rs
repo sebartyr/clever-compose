@@ -739,12 +739,15 @@ fn collect_tree(root: &FsPath, dir: &FsPath, ignore: &DockerIgnore, out: &mut Ve
 }
 
 /// Résolution d'un template : FQDN dérivés des ids (phase 0), secrets lus à
-/// la source, variables d'addon laissées à l'expansion du shim.
+/// la source, variables d'addon laissées à l'expansion du shim. Une valeur
+/// expansée par le shim voit les `$` de ses littéraux et secrets doublés.
 pub fn resolve(t: &Template, plan: &Plan, app: &App, state: &State, project_dir: &FsPath) -> Result<String, String> {
+    let shim = t.expanded_by_shim();
+    let escape = |s: &str| if shim { cc_compose_model::shim::escape_expansion(s) } else { s.to_string() };
     let mut out = String::new();
     for seg in &t.0 {
         match seg {
-            Segment::Literal(s) => out.push_str(s),
+            Segment::Literal(s) => out.push_str(&escape(s)),
             Segment::Ref(Reference::MemberFqdn { member }) => {
                 let (kind, service, net) = crate::emit::member_parts(plan, &member.0).ok_or_else(|| format!("membre inconnu {}", member.0))?;
                 let member_id = match kind {
@@ -764,10 +767,10 @@ pub fn resolve(t: &Template, plan: &Plan, app: &App, state: &State, project_dir:
                         // le fichier qu'un montage Docker exposerait (PEM,
                         // OpenSSH les exigent).
                         let v = std::fs::read_to_string(&p).map_err(|e| format!("secret `{name}` : {} : {e}", p.display()))?;
-                        out.push_str(&v);
+                        out.push_str(&escape(&v));
                     }
                     SecretSource::Environment { var } => {
-                        out.push_str(&std::env::var(var).map_err(|_| format!("secret `{name}` : variable {var} absente"))?);
+                        out.push_str(&escape(&std::env::var(var).map_err(|_| format!("secret `{name}` : variable {var} absente"))?));
                     }
                 }
             }
