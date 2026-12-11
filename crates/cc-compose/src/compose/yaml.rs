@@ -23,7 +23,7 @@
 
 use indexmap::IndexMap;
 use saphyr::{MarkedYamlOwned, ScalarStyle, YamlDataOwned, YamlLoader};
-use saphyr_parser::Parser;
+use saphyr_parser::{Event, Parser, SpannedEventReceiver};
 use thiserror::Error;
 
 use super::node::{Node, Span, Value};
@@ -36,16 +36,83 @@ pub enum YamlError {
     Structure { line: usize, col: usize, message: String },
     #[error("le fichier contient {0} documents YAML, un seul est attendu")]
     MultipleDocuments(usize),
+    #[error("ligne {line}, colonne {col} : expansion d'alias excessive (plus de {limit} nœuds produits par les alias)")]
+    ExcessiveAliasing { line: usize, col: usize, limit: u64 },
+}
+
+/// Nombre maximal de nœuds que les alias peuvent produire en se dépliant.
+/// Le chargeur de `saphyr` copie le nœud ancré à chaque alias : sans borne,
+/// quelques Kio d'alias imbriqués (« billion laughs ») suffisent à épuiser
+/// la mémoire. go-yaml, qu'utilise Compose, refuse de même un « excessive
+/// aliasing » ; 400 000 est son seuil en deçà duquel tout est permis, très
+/// au-delà de ce qu'un compose réel déplie.
+const MAX_ALIAS_EXPANSION: u64 = 400_000;
+
+/// Intercale un compteur entre le parseur et le chargeur : chaque nœud
+/// ancré mémorise sa taille dépliée, chaque alias ajoute la taille de son
+/// ancre au total. Au-delà de la borne, plus aucun événement n'est transmis
+/// au chargeur, si bien que la copie n'a jamais lieu.
+struct AliasGuard<'input> {
+    inner: YamlLoader<'input, MarkedYamlOwned>,
+    /// Taille dépliée de chaque ancre, par identifiant.
+    sizes: std::collections::HashMap<usize, u64>,
+    /// Nœuds ouverts (séquences, mappings) : ancre et taille courante.
+    stack: Vec<(usize, u64)>,
+    expanded: u64,
+    exceeded: Option<saphyr_parser::Span>,
+}
+
+impl AliasGuard<'_> {
+    fn add(&mut self, size: u64, anchor: usize) {
+        if anchor != 0 {
+            self.sizes.insert(anchor, size);
+        }
+        if let Some(top) = self.stack.last_mut() {
+            top.1 = top.1.saturating_add(size);
+        }
+    }
+}
+
+impl<'input> SpannedEventReceiver<'input> for AliasGuard<'input> {
+    fn on_event(&mut self, ev: Event<'input>, span: saphyr_parser::Span) {
+        if self.exceeded.is_some() {
+            return;
+        }
+        match &ev {
+            Event::Scalar(_, _, anchor, _) => self.add(1, *anchor),
+            Event::SequenceStart(anchor, _) | Event::MappingStart(anchor, _) => self.stack.push((*anchor, 1)),
+            Event::SequenceEnd | Event::MappingEnd => {
+                if let Some((anchor, size)) = self.stack.pop() {
+                    self.add(size, anchor);
+                }
+            }
+            Event::Alias(id) => {
+                let size = self.sizes.get(id).copied().unwrap_or(1);
+                self.expanded = self.expanded.saturating_add(size);
+                if self.expanded > MAX_ALIAS_EXPANSION {
+                    self.exceeded = Some(span);
+                    return;
+                }
+                self.add(size, 0);
+            }
+            _ => {}
+        }
+        self.inner.on_event(ev, span);
+    }
 }
 
 /// Charge un fichier YAML en arbre brut. `file` est l'index du fichier dans
 /// la table du projet, reporté dans chaque [`Span`].
 pub fn load(source: &str, file: usize) -> Result<Node, YamlError> {
     let mut parser = Parser::new_from_str(source);
-    let mut loader: YamlLoader<'_, MarkedYamlOwned> = YamlLoader::default();
-    loader.early_parse(false);
-    parser.load(&mut loader, true)?;
-    let mut docs = loader.into_documents();
+    let mut inner: YamlLoader<'_, MarkedYamlOwned> = YamlLoader::default();
+    inner.early_parse(false);
+    let mut guard = AliasGuard { inner, sizes: Default::default(), stack: Vec::new(), expanded: 0, exceeded: None };
+    parser.load(&mut guard, true)?;
+    if let Some(at) = guard.exceeded {
+        return Err(YamlError::ExcessiveAliasing { line: at.start.line(), col: at.start.col() + 1, limit: MAX_ALIAS_EXPANSION });
+    }
+    let mut docs = guard.inner.into_documents();
     // Un document vide se charge en BadValue : équivaut à un fichier vide.
     docs.retain(|d| !matches!(d.data, YamlDataOwned::BadValue));
     match docs.len() {
@@ -486,5 +553,27 @@ mod tests {
         assert_eq!(m["e"].value, Value::Null);
         assert_eq!(m["f"].value, Value::Str("12".into()));
         assert_eq!(m["c"].span.line, 3);
+    }
+
+    #[test]
+    fn excessive_aliasing_is_refused() {
+        let mut src = String::from("a: &a [x, x, x, x, x, x, x, x, x, x]\n");
+        let names = ["a", "b", "c", "d", "e", "f", "g", "h", "i"];
+        for w in names.windows(2) {
+            let refs = vec![format!("*{}", w[0]); 10].join(", ");
+            src.push_str(&format!("{}: &{} [{refs}]\n", w[1], w[1]));
+        }
+        src.push_str("x-big: *i\n");
+        let e = load(&src, 0).unwrap_err();
+        assert!(matches!(e, YamlError::ExcessiveAliasing { .. }), "{e}");
+        assert!(e.to_string().contains("expansion d'alias excessive"));
+    }
+
+    #[test]
+    fn ordinary_aliases_are_expanded() {
+        let doc = load("x-common: &c {image: app, environment: {A: 1}}\nservices:\n  a: *c\n  b: *c\n", 0).unwrap();
+        let s = doc.as_map().unwrap()["services"].as_map().unwrap();
+        assert_eq!(s["a"].value, s["b"].value);
+        assert_eq!(s["a"].as_map().unwrap()["image"].value, Value::Str("app".into()));
     }
 }
