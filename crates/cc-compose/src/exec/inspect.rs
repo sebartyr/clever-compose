@@ -113,9 +113,9 @@ pub async fn discover<P: Platform>(project: &str, platform: &P) -> Result<Invent
     })
     .await?;
     for (x, tags) in tagged_addons {
-        let tagged = tags.iter().any(|t| t == &project_tag);
-        let service = tags.iter().find_map(|t| t.strip_prefix("compose-service=")).map(str::to_string).unwrap_or_else(|| x.name[prefix.len()..].to_string());
-        inv.addons.push(ProjectAddon { service, info: x, tagged });
+        if let Some((service, tagged)) = addon_membership(project, &x.name, &tags) {
+            inv.addons.push(ProjectAddon { service, info: x, tagged });
+        }
     }
     for x in platform.list_ngs().await? {
         if x.label.starts_with(&prefix) && x.tags.iter().any(|t| t == &project_tag) {
@@ -125,6 +125,23 @@ pub async fn discover<P: Platform>(project: &str, platform: &P) -> Result<Invent
     inv.apps.sort_by(|a, b| a.service.cmp(&b.service));
     inv.addons.sort_by(|a, b| a.service.cmp(&b.service));
     Ok(inv)
+}
+
+/// Rattachement d'un addon candidat (nom au préfixe `{project}-`) au
+/// projet, d'après ses tags : `(service, tagué)`, ou `None` s'il porte le
+/// `compose-project=` d'un autre projet (`web-api-db` du projet `web-api`
+/// vu depuis `web`). Le `compose-service=` n'est lu que sur un addon tagué
+/// pour ce projet : celui d'un addon étranger (`db`) prendrait le nom d'un
+/// service du projet (logs, drift sur le mauvais addon).
+pub fn addon_membership(project: &str, name: &str, tags: &[String]) -> Option<(String, bool)> {
+    let project_tag = format!("compose-project={project}");
+    let tagged = tags.iter().any(|t| t == &project_tag);
+    if !tagged && tags.iter().any(|t| t.starts_with("compose-project=")) {
+        return None;
+    }
+    let from_name = name.strip_prefix(&format!("{project}-")).unwrap_or(name).to_string();
+    let service = if tagged { tags.iter().find_map(|t| t.strip_prefix("compose-service=")).map(str::to_string).unwrap_or(from_name) } else { from_name };
+    Some((service, tagged))
 }
 
 /// Tous les projets clever-compose de l'organisation : les valeurs du tag
@@ -344,5 +361,17 @@ mod tests {
         assert_eq!(parse_duration("2h"), Some(Duration::from_secs(7200)));
         assert_eq!(parse_duration("2026-09-13T00:00:00Z"), None);
         assert_eq!(parse_duration("999999999999999999d"), None);
+    }
+
+    #[test]
+    fn foreign_addon_is_not_taken_for_a_project_service() {
+        let t = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        // Addon du projet `web-api` vu depuis `web` : écarté.
+        assert_eq!(addon_membership("web", "web-api-db", &t(&["compose-project=web-api", "compose-service=db"])), None);
+        // Le nôtre : service lu dans le tag.
+        assert_eq!(addon_membership("web", "web-db", &t(&["compose-project=web", "compose-service=db"])), Some(("db".into(), true)));
+        // Sans tag (manuel, ancienne version) : montré, non tagué, service
+        // tiré du nom, jamais d'un `compose-service=` isolé.
+        assert_eq!(addon_membership("web", "web-cache", &t(&["compose-service=db"])), Some(("cache".into(), false)));
     }
 }

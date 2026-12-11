@@ -233,7 +233,7 @@ pub fn project_files(plan: &Plan, project_dir: &Path) -> Vec<(String, PathBuf)> 
                     continue;
                 }
                 walk(root, canon_root, &p, depth + 1, out);
-            } else if p.is_file() && e.metadata().map(|m| m.len() <= 512 * 1024).unwrap_or(false) && looks_text(&p) {
+            } else if p.is_file() && std::fs::metadata(&p).map(|m| m.len() <= 512 * 1024).unwrap_or(false) && looks_text(&p) {
                 out.push((p.strip_prefix(root).unwrap_or(&p).to_string_lossy().to_string(), p.clone()));
             }
         }
