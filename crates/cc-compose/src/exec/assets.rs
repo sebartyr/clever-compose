@@ -214,7 +214,7 @@ pub fn looks_text(path: &Path) -> bool {
 /// `node_modules`, `target`, `.terraform`, `.clever-compose/`, ni un
 /// fichier déclaré comme secret (`secrets.*.file`).
 pub fn project_files(plan: &Plan, project_dir: &Path) -> Vec<(String, PathBuf)> {
-    fn walk(root: &Path, dir: &Path, depth: usize, out: &mut Vec<(String, PathBuf)>) {
+    fn walk(root: &Path, canon_root: &Path, dir: &Path, depth: usize, out: &mut Vec<(String, PathBuf)>) {
         if depth > 6 {
             return;
         }
@@ -222,18 +222,25 @@ pub fn project_files(plan: &Plan, project_dir: &Path) -> Vec<(String, PathBuf)> 
         for e in rd.flatten() {
             let p = e.path();
             let name = e.file_name().to_string_lossy().to_string();
+            // Un lien symbolique n'est suivi que vers un fichier du projet :
+            // jamais vers un répertoire (boucles, arbre parcouru deux fois),
+            // ni hors du projet (`config -> ~/.config` pousserait des jetons).
+            if e.file_type().is_ok_and(|t| t.is_symlink()) && (p.is_dir() || !std::fs::canonicalize(&p).is_ok_and(|t| t.starts_with(canon_root))) {
+                continue;
+            }
             if p.is_dir() {
                 if matches!(name.as_str(), ".git" | "node_modules" | "target" | ".terraform" | ".clever-compose") {
                     continue;
                 }
-                walk(root, &p, depth + 1, out);
-            } else if p.is_file() && e.metadata().map(|m| m.len() <= 512 * 1024).unwrap_or(false) && looks_text(&p) {
+                walk(root, canon_root, &p, depth + 1, out);
+            } else if p.is_file() && std::fs::metadata(&p).map(|m| m.len() <= 512 * 1024).unwrap_or(false) && looks_text(&p) {
                 out.push((p.strip_prefix(root).unwrap_or(&p).to_string_lossy().to_string(), p.clone()));
             }
         }
     }
     let mut out = Vec::new();
-    walk(project_dir, project_dir, 0, &mut out);
+    let canon_root = std::fs::canonicalize(project_dir).unwrap_or_else(|_| project_dir.to_path_buf());
+    walk(project_dir, &canon_root, project_dir, 0, &mut out);
     let secret_files: Vec<PathBuf> = plan
         .resources
         .iter()
@@ -360,4 +367,29 @@ pub async fn remove(owner: &str, project: &str, dry_run: bool, log: &mut Log) ->
     let n = cellar.clear(owner, project).await?;
     log(&format!("assets : {n} objet(s) retiré(s) de {}/{pre}", cellar.bucket_name()));
     Ok(())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn symlinks_out_of_the_project_or_to_directories_are_not_followed() {
+        let base = crate::exec::reconcile::unique_work_dir("assets-symlinks").unwrap();
+        let (proj, outside) = (base.join("proj"), base.join("outside"));
+        std::fs::create_dir_all(proj.join("sub")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(proj.join("compose.yaml"), "services: {}\n").unwrap();
+        std::fs::write(proj.join("sub/app.conf"), "x=1\n").unwrap();
+        std::fs::write(outside.join("token.json"), "{\"secret\":1}\n").unwrap();
+        std::os::unix::fs::symlink(&outside, proj.join("config")).unwrap();
+        std::os::unix::fs::symlink(outside.join("token.json"), proj.join("token.json")).unwrap();
+        std::os::unix::fs::symlink(&proj, proj.join("loop")).unwrap();
+        std::os::unix::fs::symlink(proj.join("sub/app.conf"), proj.join("app.conf")).unwrap();
+        let plan = Plan { project: "p".into(), spec_hash: String::new(), resources: Vec::new(), assets: true };
+        let mut got: Vec<String> = project_files(&plan, &proj).into_iter().map(|(rel, _)| rel).collect();
+        got.sort();
+        let _ = std::fs::remove_dir_all(&base);
+        assert_eq!(got, vec!["app.conf", "compose.yaml", "sub/app.conf"]);
+    }
 }

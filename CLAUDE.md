@@ -344,7 +344,12 @@ refusé au lieu d'écraser la valeur de la console par du vide). Un plan
 d'addon repris met le compose d'accord avec l'existant (pas de migration).
 
 `down` supprime par nom et tag ; les addons seulement avec `--yes` ; les apps
-sans tag (créées par Terraform) sont laissées à `terraform destroy`.
+sans tag (créées par Terraform) sont laissées à `terraform destroy`. Les
+addons portent aussi `compose-project=` (route `…/addons/{id}/tags`), posé
+par `up` à leur création seulement (jamais sur un Cellar `external`) : un
+addon au préfixe du projet sans ce tag (autre projet, créé à la main ou
+avant le 11/12/2026) n'est jamais supprimé, l'utilisateur ajoute le tag s'il
+le veut.
 
 ---
 

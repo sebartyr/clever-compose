@@ -1,7 +1,8 @@
 //! `ps` et `logs` : lecture de l'état d'un projet déployé, sans plan ni
 //! état local (CLAUDE.md §7). Tout part du nom du projet : applications et
-//! network groups par tag `compose-project=`, addons par préfixe de nom et
-//! fournisseur connu, comme `down`.
+//! network groups par tag `compose-project=` ; addons candidats par préfixe
+//! de nom et fournisseur connu, rattachés au projet par ce même tag (posé
+//! par `up` à la création de l'addon), comme `down`.
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -56,7 +57,7 @@ pub fn status_keys(apps: &[ProjectApp]) -> Vec<(String, bool)> {
 }
 
 /// Fournisseurs d'addons que l'outil crée : les seuls candidats à la
-/// découverte par nom (les addons n'ont pas de tags).
+/// découverte par nom, confirmés ensuite par le tag `compose-project=`.
 pub const ADDON_PROVIDERS: &[&str] = &["postgresql-addon", "mysql-addon", "redis-addon", "mongodb-addon", "es-addon", "cellar-addon"];
 
 /// Une application du projet, avec le service Compose lu dans ses tags.
@@ -73,11 +74,18 @@ pub struct ProjectApp {
     pub tagged: bool,
 }
 
-/// Un addon du projet, le service étant le nom sans le préfixe du projet.
+/// Un addon du projet, le service étant lu dans le tag `compose-service=`,
+/// sinon le nom sans le préfixe du projet.
 #[derive(Debug, Clone)]
 pub struct ProjectAddon {
     pub service: String,
     pub info: AddonInfo,
+    /// Porte le tag `compose-project=` du projet (posé par `up` à sa
+    /// création). Sinon il a seulement un nom qui commence par le préfixe :
+    /// addon d'un autre projet (`web-api-db` pour le projet `web`), créé à
+    /// la main, ou par une version de l'outil qui ne taguait pas les
+    /// addons. `ps` et `logs` le montrent, `down` ne le supprime jamais.
+    pub tagged: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -98,9 +106,15 @@ pub async fn discover<P: Platform>(project: &str, platform: &P) -> Result<Invent
         let service = tags.iter().find_map(|t| t.strip_prefix("compose-service=")).map(str::to_string).unwrap_or_else(|| x.name[prefix.len()..].to_string());
         inv.apps.push(ProjectApp { service, info: x, tags, tagged });
     }
-    for x in platform.list_addons().await? {
-        if x.name.starts_with(&prefix) && ADDON_PROVIDERS.contains(&x.provider.as_str()) {
-            inv.addons.push(ProjectAddon { service: x.name[prefix.len()..].to_string(), info: x });
+    let candidates: Vec<AddonInfo> = platform.list_addons().await?.into_iter().filter(|x| x.name.starts_with(&prefix) && ADDON_PROVIDERS.contains(&x.provider.as_str())).collect();
+    let tagged_addons = each(candidates, |x| async move {
+        let tags = platform.get_addon_tags(&x.id).await?;
+        Ok((x, tags))
+    })
+    .await?;
+    for (x, tags) in tagged_addons {
+        if let Some((service, tagged)) = addon_membership(project, &x.name, &tags) {
+            inv.addons.push(ProjectAddon { service, info: x, tagged });
         }
     }
     for x in platform.list_ngs().await? {
@@ -111,6 +125,23 @@ pub async fn discover<P: Platform>(project: &str, platform: &P) -> Result<Invent
     inv.apps.sort_by(|a, b| a.service.cmp(&b.service));
     inv.addons.sort_by(|a, b| a.service.cmp(&b.service));
     Ok(inv)
+}
+
+/// Rattachement d'un addon candidat (nom au préfixe `{project}-`) au
+/// projet, d'après ses tags : `(service, tagué)`, ou `None` s'il porte le
+/// `compose-project=` d'un autre projet (`web-api-db` du projet `web-api`
+/// vu depuis `web`). Le `compose-service=` n'est lu que sur un addon tagué
+/// pour ce projet : celui d'un addon étranger (`db`) prendrait le nom d'un
+/// service du projet (logs, drift sur le mauvais addon).
+pub fn addon_membership(project: &str, name: &str, tags: &[String]) -> Option<(String, bool)> {
+    let project_tag = format!("compose-project={project}");
+    let tagged = tags.iter().any(|t| t == &project_tag);
+    if !tagged && tags.iter().any(|t| t.starts_with("compose-project=")) {
+        return None;
+    }
+    let from_name = name.strip_prefix(&format!("{project}-")).unwrap_or(name).to_string();
+    let service = if tagged { tags.iter().find_map(|t| t.strip_prefix("compose-service=")).map(str::to_string).unwrap_or(from_name) } else { from_name };
+    Some((service, tagged))
 }
 
 /// Tous les projets clever-compose de l'organisation : les valeurs du tag
@@ -170,7 +201,9 @@ pub async fn ps<P: Platform>(project: &str, platform: &P, log: &mut Log) -> Resu
         rows.push([a.service.clone(), kind.into(), a.info.id.clone(), state, access]);
     }
     for a in &inv.addons {
-        rows.push([a.service.clone(), "addon".into(), a.info.id.clone(), format!("{} ({})", a.info.provider.trim_end_matches("-addon"), a.info.plan_slug), String::new()]);
+        let state = format!("{} ({})", a.info.provider.trim_end_matches("-addon"), a.info.plan_slug);
+        let state = if a.tagged { state } else { format!("{state} (sans tag `compose-project={project}` : pas à ce projet ?)") };
+        rows.push([a.service.clone(), "addon".into(), a.info.id.clone(), state, String::new()]);
     }
     for n in &inv.ngs {
         rows.push([n.label.trim_start_matches(&format!("{project}-")).to_string(), "réseau".into(), n.id.clone(), format!("{} membre(s)", n.members.len()), String::new()]);
@@ -290,7 +323,9 @@ pub fn parse_duration(s: &str) -> Option<Duration> {
         "d" => 86400,
         _ => return None,
     };
-    Some(Duration::from_secs(n * mult))
+    // Une valeur hors de portée n'est pas une durée : `None`, comme une
+    // unité inconnue (pas de débordement ni de panic).
+    n.checked_mul(mult).map(Duration::from_secs)
 }
 
 /// Secondes depuis l'epoch en RFC 3339 UTC (calendrier proleptique,
@@ -327,5 +362,18 @@ mod tests {
         assert_eq!(parse_duration("90s"), Some(Duration::from_secs(90)));
         assert_eq!(parse_duration("2h"), Some(Duration::from_secs(7200)));
         assert_eq!(parse_duration("2026-09-13T00:00:00Z"), None);
+        assert_eq!(parse_duration("999999999999999999d"), None);
+    }
+
+    #[test]
+    fn foreign_addon_is_not_taken_for_a_project_service() {
+        let t = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        // Addon du projet `web-api` vu depuis `web` : écarté.
+        assert_eq!(addon_membership("web", "web-api-db", &t(&["compose-project=web-api", "compose-service=db"])), None);
+        // Le nôtre : service lu dans le tag.
+        assert_eq!(addon_membership("web", "web-db", &t(&["compose-project=web", "compose-service=db"])), Some(("db".into(), true)));
+        // Sans tag (manuel, ancienne version) : montré, non tagué, service
+        // tiré du nom, jamais d'un `compose-service=` isolé.
+        assert_eq!(addon_membership("web", "web-cache", &t(&["compose-service=db"])), Some(("cache".into(), false)));
     }
 }

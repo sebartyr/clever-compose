@@ -61,6 +61,23 @@ pub async fn up<P: Platform>(plan: &Plan, platform: &P, opts: &Options<'_>, log:
                     } else {
                         log(&format!("addon {} : existe ({})", a.name, x.id));
                     }
+                    // Le tag `compose-project=` marque un addon créé par `up`,
+                    // le seul que `down` supprime. Il n'est posé qu'à la
+                    // création : un homonyme repris sans lui (créé à la main,
+                    // ou par une version qui ne taguait pas les addons) n'est
+                    // pas adopté en silence, l'utilisateur ajoute le tag s'il
+                    // veut que `down --yes` le supprime.
+                    if !a.external {
+                        let tags = platform.get_addon_tags(&x.id).await?;
+                        if tags.iter().any(|t| t == &project_tag) {
+                            let wanted = merge_tags(&tags, &a.tags);
+                            if tags != wanted && !opts.dry_run {
+                                platform.set_addon_tags(&x.id, &wanted).await?;
+                            }
+                        } else {
+                            log(&format!("addon {} : sans le tag `{project_tag}`, utilisé mais jamais supprimé par `down` ; ajoutez ce tag à l'addon ({}) pour qu'il le soit", a.name, x.id));
+                        }
+                    }
                     state.addon_ids.insert(a.service.clone(), x.id.clone());
                     state.addon_real_ids.insert(a.service.clone(), x.real_id.clone());
                 }
@@ -71,6 +88,13 @@ pub async fn up<P: Platform>(plan: &Plan, platform: &P, opts: &Options<'_>, log:
                 None => {
                     let created = platform.create_addon(&NewAddon { name: a.name.clone(), provider: a.provider.clone(), plan: a.plan.clone(), region: a.region.clone(), version: a.version.clone(), options: a.options.clone() }).await?;
                     log(&format!("addon {} : créé ({})", a.name, created.id));
+                    // Marque du projet tout de suite, avant toute attente qui
+                    // pourrait échouer : `down` ne supprime que les addons
+                    // tagués. Un addon `external` (nom choisi par
+                    // l'utilisateur) n'est jamais supprimé : pas de tag.
+                    if !a.external {
+                        platform.set_addon_tags(&created.id, &a.tags).await?;
+                    }
                     // L'endpoint DocumentDB apparaît quelques secondes après la
                     // création : lier avant, c'est déployer sans son URI.
                     if a.options.get("documentdb").is_some_and(|v| v == "true") {
@@ -212,9 +236,12 @@ pub async fn up<P: Platform>(plan: &Plan, platform: &P, opts: &Options<'_>, log:
                         description: format!("clever-compose : service `{}` du projet `{}`", app.service, plan.project),
                     })
                     .await?;
-                check_build(&app.name, &app.scaling, &created)?;
+                // Tags d'abord : une application sans `compose-project=`
+                // serait prise pour un homonyme étranger au `up` suivant
+                // (doublon) et laissée par `down`.
                 platform.set_tags(&created.id, &app.tags).await?;
                 log(&format!("application {} : créée ({})", app.name, created.id));
+                check_build(&app.name, &app.scaling, &created)?;
                 state.app_ids.insert(app.service.clone(), created.id);
             }
         }
@@ -313,6 +340,16 @@ pub async fn up<P: Platform>(plan: &Plan, platform: &P, opts: &Options<'_>, log:
         }
         let mut current = platform.get_env(app_id).await?;
         current.sort_by(|a, b| a.name.cmp(&b.name));
+        // Sans identifiants sur ce poste (autre poste, CI, projet déposé),
+        // ceux que l'application porte déjà pour le registre de son image
+        // restent : les retirer casserait le pull au redéploiement.
+        if let Source::Synthetic { image, .. } = &app.source {
+            let kept = kept_registry_login(&current, &wanted, &crate::plan::registry::registry_host(image));
+            if !kept.is_empty() {
+                log(&format!("application {} : identifiants du registre privé conservés depuis la plateforme (aucun pour cet hôte sur ce poste)", app.name));
+                wanted.extend(kept);
+            }
+        }
         let foreign: Vec<&str> = {
             let managed: std::collections::BTreeSet<&str> = current.iter().find(|e| e.name == MANAGED_VAR).map(|e| e.value.split(',').filter(|s| !s.is_empty()).collect()).unwrap_or_default();
             current.iter().map(|e| e.name.as_str()).filter(|n| *n != MANAGED_VAR && !managed.contains(n) && !wanted.iter().any(|w| w.name == *n)).collect()
@@ -412,6 +449,10 @@ async fn deploy<P: Platform>(plan: &Plan, app: &App, state: &State, platform: &P
     }
     let app_id = &state.app_ids[&app.service];
     let info = platform.get_app(app_id).await?;
+    // Dernier déploiement relevé AVANT le push : celui que le hook git ou
+    // `redeploy` déclenche est créé de façon asynchrone, l'attente ne
+    // conclut que sur un déploiement d'un autre id.
+    let last = platform.last_deployment(app_id).await?;
     // Lecture du contexte, dépôt synthétique et push (libgit2, réseau
     // synchrone) hors du runtime : un serveur reste réactif pendant
     // un `up`, et les autres déploiements avancent. Répertoire de travail
@@ -436,7 +477,6 @@ async fn deploy<P: Platform>(plan: &Plan, app: &App, state: &State, platform: &P
     } else {
         journal.say(&format!("application {} : dépôt inchangé ({}), push sauté", app.name, &local.to_string()[..12]));
     }
-    let last = platform.last_deployment(app_id).await?;
     let never_deployed = info.state == "SHOULD_BE_DOWN" && last.is_none();
     // Un dernier déploiement en échec se retente : la cause est souvent
     // externe (addon pas encore joignable) et rien dans le dépôt n'a changé.
@@ -449,7 +489,7 @@ async fn deploy<P: Platform>(plan: &Plan, app: &App, state: &State, platform: &P
         journal.say(&format!("application {} : redéploiement demandé{}", app.name, if failed { " (dernier déploiement en échec)" } else if stopped { " (arrêtée)" } else { "" }));
     }
     if (pushed || restart || never_deployed || failed || stopped) && !opts.no_wait {
-        wait_deployment(platform, app_id, &app.name, journal, false).await?;
+        wait_deployment(platform, app_id, &app.name, last.as_ref().map(|d| d.id), journal, false).await?;
     }
     Ok(())
 }
@@ -614,7 +654,8 @@ pub fn repo_files(app: &App, project_dir: &FsPath) -> Result<Vec<sources::File>,
         let root = project_dir.join(context.trim_start_matches("./"));
         let ignore = DockerIgnore::load(&root)?;
         let mut total: u64 = files.iter().map(|f| f.content.len() as u64).sum();
-        collect_tree(&root, &root, &ignore, &mut files, &mut total)?;
+        let mut seen: std::collections::HashSet<String> = files.iter().map(|f| f.path.clone()).collect();
+        collect_tree(&root, &root, &ignore, &mut files, &mut seen, &mut total)?;
     }
     Ok(files)
 }
@@ -664,7 +705,9 @@ impl DockerIgnore {
     }
 }
 
-fn collect_tree(root: &FsPath, dir: &FsPath, ignore: &DockerIgnore, out: &mut Vec<sources::File>, total: &mut u64) -> Result<(), String> {
+/// `seen` : chemins déjà dans `out` (fichiers copiés du plan), pour ne pas
+/// les doubler sans reparcourir la liste à chaque fichier.
+fn collect_tree(root: &FsPath, dir: &FsPath, ignore: &DockerIgnore, out: &mut Vec<sources::File>, seen: &mut std::collections::HashSet<String>, total: &mut u64) -> Result<(), String> {
     let mut entries: Vec<_> = std::fs::read_dir(dir).map_err(|e| format!("{} : {e}", dir.display()))?.filter_map(|e| e.ok()).collect();
     entries.sort_by_key(|e| e.file_name());
     for e in entries {
@@ -675,8 +718,8 @@ fn collect_tree(root: &FsPath, dir: &FsPath, ignore: &DockerIgnore, out: &mut Ve
         }
         let ft = e.file_type().map_err(|x| x.to_string())?;
         if ft.is_dir() {
-            collect_tree(root, &path, ignore, out, total)?;
-        } else if ft.is_file() && !out.iter().any(|f| f.path == rel) {
+            collect_tree(root, &path, ignore, out, seen, total)?;
+        } else if ft.is_file() && !seen.contains(&rel) {
             *total += e.metadata().map(|m| m.len()).unwrap_or(0);
             if *total > MAX_CONTEXT {
                 return Err(format!("contexte de build {} : plus de {} Mio à pousser ; excluez ce qui n'entre pas dans l'image avec un .dockerignore (node_modules, target, données…)", root.display(), MAX_CONTEXT / (1024 * 1024)));
@@ -688,6 +731,7 @@ fn collect_tree(root: &FsPath, dir: &FsPath, ignore: &DockerIgnore, out: &mut Ve
             };
             #[cfg(not(unix))]
             let executable = false;
+            seen.insert(rel.clone());
             out.push(sources::File { path: rel, content: std::fs::read(&path).map_err(|x| format!("{} : {x}", path.display()))?, executable });
         }
     }
@@ -716,8 +760,11 @@ pub fn resolve(t: &Template, plan: &Plan, app: &App, state: &State, project_dir:
                 match &b.source {
                     SecretSource::File { path } => {
                         let p = project_dir.join(path.trim_start_matches("./"));
+                        // Contenu exact, sauts de ligne finaux compris, comme
+                        // le fichier qu'un montage Docker exposerait (PEM,
+                        // OpenSSH les exigent).
                         let v = std::fs::read_to_string(&p).map_err(|e| format!("secret `{name}` : {} : {e}", p.display()))?;
-                        out.push_str(v.trim_end_matches('\n'));
+                        out.push_str(&v);
                     }
                     SecretSource::Environment { var } => {
                         out.push_str(&std::env::var(var).map_err(|_| format!("secret `{name}` : variable {var} absente"))?);
@@ -729,11 +776,13 @@ pub fn resolve(t: &Template, plan: &Plan, app: &App, state: &State, project_dir:
     Ok(out)
 }
 
-/// Attend l'issue du dernier déploiement ; `progress` : une ligne de
+/// Attend l'issue du déploiement déclenché après `before` (id du dernier
+/// déploiement relevé avant le push ou le `redeploy`) : tant que la
+/// plateforme rend encore celui-là, le nouveau n'est pas enregistré et son
+/// état ancien (`OK` ou `FAIL`) ne dit rien. `progress` : une ligne de
 /// progression propre (sinon l'appelant en tient une commune).
-async fn wait_deployment<P: Platform>(platform: &P, app_id: &str, name: &str, journal: &Journal<'_>, progress: bool) -> Result<(), String> {
+async fn wait_deployment<P: Platform>(platform: &P, app_id: &str, name: &str, before: Option<u64>, journal: &Journal<'_>, progress: bool) -> Result<(), String> {
     let started = std::time::Instant::now();
-    let mut last_seen: Option<u64> = None;
     loop {
         if started.elapsed() > Duration::from_secs(30 * 60) {
             return Err(format!("application {name} : déploiement trop long (30 min)"));
@@ -743,8 +792,8 @@ async fn wait_deployment<P: Platform>(platform: &P, app_id: &str, name: &str, jo
         }
         tokio::time::sleep(Duration::from_secs(2)).await;
         let Some(d) = platform.last_deployment(app_id).await? else { continue };
-        if last_seen != Some(d.id) {
-            last_seen = Some(d.id);
+        if !is_new_deployment(before, d.id) {
+            continue;
         }
         match d.state.as_str() {
             "OK" => {
@@ -766,6 +815,8 @@ async fn wait_deployment<P: Platform>(platform: &P, app_id: &str, name: &str, jo
 pub async fn stop_start<P: Platform>(project: &str, platform: &P, start: bool, log: &mut Log) -> Result<(), String> {
     let inv = super::inspect::discover(project, platform).await?;
     let mut touched = 0;
+    // Dernier déploiement avant `redeploy`, pour attendre le suivant.
+    let mut before: BTreeMap<String, Option<u64>> = BTreeMap::new();
     for a in &inv.apps {
         if !a.tagged || a.info.instance.lifetime == "TASK" {
             continue;
@@ -776,6 +827,7 @@ pub async fn stop_start<P: Platform>(project: &str, platform: &P, start: bool, l
                 log(&format!("application {name} : déjà en marche"));
                 continue;
             }
+            before.insert(id.clone(), platform.last_deployment(id).await?.map(|d| d.id));
             platform.redeploy(id).await?;
             log(&format!("application {name} : démarrage demandé"));
             touched += 1;
@@ -791,8 +843,8 @@ pub async fn stop_start<P: Platform>(project: &str, platform: &P, start: bool, l
     }
     if start && touched > 0 {
         for a in &inv.apps {
-            if a.tagged && a.info.instance.lifetime != "TASK" && a.info.state != "SHOULD_BE_UP" {
-                wait_deployment(platform, &a.info.id, &a.info.name, &Journal::new(log), true).await?;
+            if let Some(prev) = before.get(&a.info.id) {
+                wait_deployment(platform, &a.info.id, &a.info.name, *prev, &Journal::new(log), true).await?;
             }
         }
     }
@@ -822,6 +874,12 @@ pub async fn down<P: Platform>(project: &str, platform: &P, dry_run: bool, confi
     }
     for a in &inv.addons {
         let (name, id) = (&a.info.name, &a.info.id);
+        // Seul un addon tagué par `up` est au projet : un nom au préfixe du
+        // projet peut être celui d'un autre (`web-api-db` pour `web`).
+        if !a.tagged {
+            log(&format!("addon {name} ({id}) : sans le tag `compose-project={project}`, conservé (autre projet, créé à la main ou avant le marquage des addons ; ajoutez ce tag pour que `down --yes` le supprime)"));
+            continue;
+        }
         if dry_run {
             log(&format!("addon {name} ({id}) : à supprimer (données perdues)"));
         } else if !confirm {
@@ -845,6 +903,27 @@ pub async fn down<P: Platform>(project: &str, platform: &P, dry_run: bool, confi
         log(&format!("aucune application taguée `compose-project={project}` : rien à faire ?"));
     }
     Ok(())
+}
+
+/// Un déploiement lu après le déclenchement est-il le nouveau ? Oui dès
+/// que son id diffère du dernier relevé avant (ou qu'il n'y en avait pas).
+fn is_new_deployment(before: Option<u64>, seen: u64) -> bool {
+    before != Some(seen)
+}
+
+/// Identifiants de registre (`CC_DOCKER_LOGIN_*`) que l'application porte
+/// déjà et que `up` gérait, à garder quand ce poste n'en fournit aucun
+/// (`wanted` sans `CC_DOCKER_LOGIN_SERVER`) et qu'ils visent bien le
+/// registre de l'image (`host`) : sinon `merge_env` les retirerait et le
+/// pull de l'image privée échouerait au redéploiement. Un autre hôte (image
+/// changée de registre) ne garde rien.
+pub fn kept_registry_login(current: &[PEnv], wanted: &[PEnv], host: &str) -> Vec<PEnv> {
+    const LOGIN: [&str; 3] = ["CC_DOCKER_LOGIN_SERVER", "CC_DOCKER_LOGIN_USERNAME", "CC_DOCKER_LOGIN_PASSWORD"];
+    if wanted.iter().any(|w| w.name == LOGIN[0]) || !current.iter().any(|e| e.name == LOGIN[0] && e.value == host) {
+        return Vec::new();
+    }
+    let managed: std::collections::BTreeSet<&str> = current.iter().find(|e| e.name == MANAGED_VAR).map(|e| e.value.split(',').collect()).unwrap_or_default();
+    current.iter().filter(|e| LOGIN.contains(&e.name.as_str()) && managed.contains(e.name.as_str())).cloned().collect()
 }
 
 /// Variable qui liste ce que l'outil gère dans l'environnement d'une
@@ -906,6 +985,28 @@ mod env_tests {
         let current = vec![v("OLD", "1")];
         let out = merge_env(&current, vec![v("A", "1")]);
         assert!(out.iter().any(|e| e.name == "OLD"));
+    }
+
+    #[test]
+    fn registry_login_is_kept_without_local_credentials() {
+        let current = vec![v("CC_DOCKER_LOGIN_PASSWORD", "pw"), v("CC_DOCKER_LOGIN_SERVER", "ghcr.io"), v("CC_DOCKER_LOGIN_USERNAME", "me"), v(MANAGED_VAR, "CC_DOCKER_LOGIN_PASSWORD,CC_DOCKER_LOGIN_SERVER,CC_DOCKER_LOGIN_USERNAME")];
+        let kept = kept_registry_login(&current, &[v("A", "1")], "ghcr.io");
+        assert_eq!(kept.len(), 3);
+        let mut wanted = vec![v("A", "1")];
+        wanted.extend(kept);
+        let out = merge_env(&current, wanted);
+        assert_eq!(out.iter().find(|e| e.name == "CC_DOCKER_LOGIN_PASSWORD").unwrap().value, "pw");
+        // Identifiants du poste fournis : ils l'emportent, rien à garder.
+        assert!(kept_registry_login(&current, &[v("CC_DOCKER_LOGIN_SERVER", "ghcr.io")], "ghcr.io").is_empty());
+        // Image passée sur un autre registre : les anciens partent.
+        assert!(kept_registry_login(&current, &[], "registry.example.com").is_empty());
+    }
+
+    #[test]
+    fn deployment_seen_before_trigger_is_not_the_new_one() {
+        assert!(!is_new_deployment(Some(41), 41));
+        assert!(is_new_deployment(Some(41), 42));
+        assert!(is_new_deployment(None, 1));
     }
 
     #[test]
