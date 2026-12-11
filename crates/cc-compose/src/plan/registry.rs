@@ -31,7 +31,12 @@ pub struct Registry {
     /// autre runtime (serveur `ui` à l'arrêt) panique, sauf par
     /// `shutdown_background`, prévu pour ce cas.
     runtime: Option<tokio::runtime::Runtime>,
-    client: Client,
+    /// Deux clients : `oci-client` garde la première authentification vue
+    /// pour un registre (`store_auth_if_needed`) et les jetons obtenus avec
+    /// elle. Un seul client réutiliserait l'accès anonyme refusé pour la
+    /// relecture avec identifiants.
+    anonymous_client: Client,
+    authenticated_client: Client,
     auths: HashMap<String, (String, String)>,
     cache_dir: Option<PathBuf>,
     /// Pour chaque image résolue : sa lecture a-t-elle exigé des
@@ -64,13 +69,12 @@ impl Registry {
 
     fn build(auths: HashMap<String, (String, String)>) -> Result<Self, String> {
         let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().map_err(|e| format!("runtime : {e}"))?;
-        let config = ClientConfig { platform_resolver: Some(Box::new(linux_amd64_resolver)), ..ClientConfig::default() };
-        let client = Client::new(config);
+        let client = || Client::new(ClientConfig { platform_resolver: Some(Box::new(linux_amd64_resolver)), ..ClientConfig::default() });
         let cache_dir = std::env::var_os("XDG_CACHE_HOME")
             .map(PathBuf::from)
             .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))
             .map(|c| c.join("clever-compose").join("images"));
-        Ok(Registry { runtime: Some(runtime), client, auths, cache_dir, authenticated: Mutex::new(HashMap::new()) })
+        Ok(Registry { runtime: Some(runtime), anonymous_client: client(), authenticated_client: client(), auths, cache_dir, authenticated: Mutex::new(HashMap::new()) })
     }
 
     fn cache_path(&self, image: &str) -> Option<PathBuf> {
@@ -107,7 +111,11 @@ impl Registry {
     }
 
     fn pull(&self, reference: &Reference, auth: &RegistryAuth) -> Result<(String, String), OciDistributionError> {
-        let (_, digest, config) = self.runtime.as_ref().expect("runtime du registre").block_on(self.client.pull_manifest_and_config(reference, auth))?;
+        let client = match auth {
+            RegistryAuth::Anonymous => &self.anonymous_client,
+            _ => &self.authenticated_client,
+        };
+        let (_, digest, config) = self.runtime.as_ref().expect("runtime du registre").block_on(client.pull_manifest_and_config(reference, auth))?;
         Ok((digest, config))
     }
 
