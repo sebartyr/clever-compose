@@ -183,7 +183,9 @@ s'exécute sur la plateforme ou depuis le poste.
   réel joignable, et `EADDRINUSE` au bind, `relay.rs`, 01/10/2026).
 - La plateforme n'expanse pas les variables entre elles : le shim expanse
   celles listées dans `CLEVER_COMPOSE_EXPAND` au démarrage (identifiants d'addon
-  jamais dupliqués dans la configuration ni dans l'export).
+  jamais dupliqués dans la configuration ni dans l'export). Dans ces
+  variables, `$$` vaut un `$` littéral : `resolve` et les deux exports
+  doublent les `$` des littéraux et des secrets (11/12/2026).
 - Network groups : le nom d'un membre est imposé et déterministe,
   `<app_id>.m.<ng_id>.cc-ng.cloud`, A par peer, TTL 30, liaison à chaud sans
   redémarrage, résolution depuis le conteneur via le résolveur de la VM,
@@ -298,6 +300,11 @@ qui avertit aussi ; `.env` à côté du compose ou `--env-file`),
 `proxy-resolver`, `port-assumed-http`, `redirection-tcp-multiple`,
 `replicas-fixed`, `resources-capped`, `terraform-task`, `terraform-udp`,
 `terraform-dependency-es`,
+`secret-name-collision`, `addon-init-name-conflict`, `port-8080-not-http`,
+`addon-public-port`, `include-too-deep`, `extends-too-deep`,
+`export-ident-collision`, `export-service-path`, `export-branch-ignored`,
+`export-origin-credentials`, `script-registry`, `script-secret-variable`
+(revue du 11/12/2026),
 `path-outside-project`, `secret-environment-confined` (projet déposé sur
 un serveur : `Options::confine`, aucun fichier lu hors de son répertoire,
 aucune variable d'environnement ni identifiant Docker du serveur,

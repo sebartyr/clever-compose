@@ -45,6 +45,43 @@ avait servi à corriger deux portabilités du corpus : chemins absolus dans
 `expected.yaml` remplacés par `<project>`, répertoires vides suivis par
 `.gitkeep`). Les tests se lancent en local avec `cargo test`.
 
+## Revue sécurité, performance et bugs (11/12/2026)
+
+Revue complète du dépôt (70 constats, 69 retenus après vérification
+adversariale), corrigée sur la branche `review-fixes`. Changements de
+comportement :
+
+- Projet confiné : l'environnement du processus n'entre plus dans
+  l'interpolation, `environment` sans valeur ni `env_file` (fuite des
+  identifiants du serveur). Seuls `.env` et `--env-file` du projet comptent.
+- Serveur web : `return` de la danse OAuth validé strictement (`/\evil`
+  refusé), aléa `cc_login` côté front contre le login CSRF ; projets du
+  poste (`owner: None`) visibles des seules requêtes du poste ; quotas de
+  dépôt (10 par utilisateur, 200 au total) ; limiteur par
+  `X-Forwarded-For` derrière un proxy interne ; `logs --follow` s'arrête à
+  la déconnexion du client.
+- `down` : addons rattachés par tag `compose-project=` (voir plus bas).
+- Registre : identifiants Docker Hub du poste posés seulement si l'image
+  les exige (lecture anonyme d'abord).
+- Secrets fichier : contenu exact, sauts de ligne finaux compris, dans
+  `up`, Terraform et le script.
+- Shim : `$$` littéral dans les variables expansées ; amont DNS relu
+  après redémarrage du conteneur ; stub DNS en TCP ; table UDP en LRU.
+- Exports : échappement HCL corrigé (seuls `${` et `%{` s'échappent),
+  `pathdiff` sur chemins canonicalisés, identifiants de registre dans
+  `bootstrap.sh`, fichiers ignorés par git exclus de `export --branches`,
+  sorties sensibles en 0600, collisions d'identifiants refusées.
+- Chargeur : alias YAML bornés, profondeur d'`include` et d'`extends`
+  bornée, cycle d'`include` détecté sur chaque chemin, `!reset` sur des
+  clés à point, fins de ligne CRLF conservées par l'édition `x-clever`.
+- Plan : réécriture d'URL bornée à l'URL, corrélation par valeur limitée
+  aux clés indicatrices, `build.args` pris en compte dans `FROM`,
+  `ENTRYPOINT` ne vide plus un `CMD` déclaré avant lui, collisions de
+  noms (secrets, tâches `-init`) refusées.
+
+Non retenus, voulus par la conception : identifiants du serveur prêtés aux
+requêtes loopback (§3), `.env` poussé dans les assets.
+
 ## Références
 
 - [clever-kubernetes-operator](https://github.com/CleverCloud/clever-kubernetes-operator) :
