@@ -20,6 +20,16 @@ pub struct What {
 
 pub fn write(plan: &Plan, project_dir: &FsPath, out_dir: &FsPath, what: &What, diags: &mut Diagnostics) -> Result<(), Diagnostic> {
     super::check_idents(plan)?;
+    // repos/<service> est vidé avant écriture : un service `.` ou `..` (noms
+    // Compose valides) y désignerait repos/ ou out_dir lui-même.
+    if what.repos {
+        for r in &plan.resources {
+            let Resource::App(app) = r else { continue };
+            if !matches!(FsPath::new(&app.service).components().collect::<Vec<_>>().as_slice(), [std::path::Component::Normal(_)]) {
+                return Err(Diagnostic::error("export-service-path", format!("service `{}` : nom inutilisable comme répertoire repos/<service> ; renommez-le", app.service)));
+            }
+        }
+    }
     std::fs::create_dir_all(out_dir).map_err(|e| Diagnostic::error("export-io", format!("{} : {e}", out_dir.display())))?;
     // Chemins relatifs (`file()`, `cat`) calculés entre deux chemins absolus :
     // `-o out` tel que tapé, face à un projet canonicalisé, donnerait
@@ -112,19 +122,31 @@ pub fn write(plan: &Plan, project_dir: &FsPath, out_dir: &FsPath, what: &What, d
 /// bootstrap.sh portent en clair les valeurs d'environnement du compose
 /// (interpolées depuis `.env` comprises).
 fn write_private(p: &FsPath, content: &[u8], mode: u32) -> std::io::Result<()> {
-    std::fs::write(p, content)?;
+    use std::io::Write;
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true).create(true).truncate(true);
+    // Créé directement avec ses droits (pas de fenêtre en 0644), puis
+    // resserré s'il existait déjà.
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut o, mode);
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode))?;
+        if std::fs::symlink_metadata(p).is_ok() {
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode))?;
+        }
     }
     #[cfg(not(unix))]
     let _ = mode;
-    Ok(())
+    o.open(p)?.write_all(content)
 }
 
-/// Vide `dir` sauf son `.git` (absent : rien à faire).
+/// Vide `dir` sauf son `.git` (absent : rien à faire ; lien symbolique :
+/// seul le lien est retiré, jamais ce qu'il désigne).
 fn clear_except_git(dir: &FsPath) -> std::io::Result<()> {
+    if std::fs::symlink_metadata(dir).is_ok_and(|m| m.file_type().is_symlink()) {
+        return std::fs::remove_file(dir);
+    }
     let entries = match std::fs::read_dir(dir) {
         Ok(e) => e,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -155,6 +177,9 @@ fn public_url(u: &str) -> (String, bool) {
     let Some((scheme, rest)) = u.split_once("://") else { return (u.to_string(), false) };
     let (authority, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
     match authority.rsplit_once('@') {
+        // `ssh://git@host/…` : un simple nom d'utilisateur, gardé ; en HTTP(S)
+        // l'utilisateur seul est souvent un jeton (`https://ghp_x@host`).
+        Some((user, _)) if !scheme.to_ascii_lowercase().starts_with("http") && !user.contains(':') => (u.to_string(), false),
         Some((_, host)) => (format!("{scheme}://{host}{path}"), true),
         None => (u.to_string(), false),
     }
@@ -191,6 +216,10 @@ fn without_git_ignored(app: &cc_compose_model::plan::App, project_dir: &FsPath, 
         Source::Synthetic { files, .. } | Source::Context { files, .. } => files,
     };
     let context = context_root(app, project_dir);
+    // Un fichier suivi par git (ajouté de force malgré le .gitignore) est
+    // déjà sur `origin` : gardé.
+    let index = repo.index().ok();
+    let tracked = |r: &std::path::Path| index.as_ref().is_some_and(|i| i.get_path(r, 0).is_some());
     let generated = ["Dockerfile", sources::CONTEXT_DOCKERFILE, "cc-shim.json", "cc-shim"];
     let (mut kept, mut ignored) = (Vec::new(), Vec::new());
     for (i, f) in files.iter().enumerate() {
@@ -205,7 +234,7 @@ fn without_git_ignored(app: &cc_compose_model::plan::App, project_dir: &FsPath, 
         };
         let rel = source.and_then(|s| std::fs::canonicalize(&s).ok()).and_then(|s| s.strip_prefix(&workdir).ok().map(|r| r.to_path_buf()));
         match rel {
-            Some(r) if repo.is_path_ignored(&r).unwrap_or(false) => ignored.push(f.path.clone()),
+            Some(r) if !tracked(&r) && repo.is_path_ignored(&r).unwrap_or(false) => ignored.push(f.path.clone()),
             _ => kept.push(f.clone()),
         }
     }
@@ -223,6 +252,8 @@ mod tests {
         assert_eq!(public_url("https://ghp_X@github.com/org/a@b.git"), ("https://github.com/org/a@b.git".into(), true));
         assert_eq!(public_url("https://github.com/org/app.git"), ("https://github.com/org/app.git".into(), false));
         assert_eq!(public_url("file:///home/u/app"), ("file:///home/u/app".into(), false));
+        assert_eq!(public_url("ssh://git@github.com/org/app.git"), ("ssh://git@github.com/org/app.git".into(), false));
+        assert_eq!(public_url("ssh://u:pw@host/app.git"), ("ssh://host/app.git".into(), true));
     }
 
     #[test]
@@ -237,6 +268,15 @@ mod tests {
         let left: Vec<_> = std::fs::read_dir(d.path()).unwrap().map(|e| e.unwrap().file_name()).collect();
         assert_eq!(left, vec![std::ffi::OsString::from(".git")]);
         clear_except_git(&d.path().join("absent")).unwrap();
+        #[cfg(unix)]
+        {
+            // Lien vers un répertoire : seul le lien part.
+            std::fs::create_dir_all(d.path().join("target")).unwrap();
+            std::fs::write(d.path().join("target/keep"), "x").unwrap();
+            std::os::unix::fs::symlink(d.path().join("target"), d.path().join("link")).unwrap();
+            clear_except_git(&d.path().join("link")).unwrap();
+            assert!(d.path().join("target/keep").exists() && !d.path().join("link").exists());
+        }
     }
 
     struct Dir(std::path::PathBuf);

@@ -311,11 +311,14 @@ fn push_interpolation(out: &mut String, chunk: &str) {
 /// références interpolées.
 fn template(t: &Template, plan: &Plan, app: &App, opts: &Options<'_>, variables: &mut Map<String, J>) -> String {
     let mut out = String::new();
+    // Littéraux consécutifs échappés ensemble : `a$` puis `{x}` échappés
+    // séparément formeraient `${x}`, évalué au `terraform apply`.
+    let mut pending = String::new();
     for seg in &t.0 {
         let mut chunk = String::new();
         match seg {
             Segment::Literal(s) => {
-                out.push_str(&lit(s));
+                pending.push_str(s);
                 continue;
             }
             Segment::Ref(Reference::MemberFqdn { member }) => match member_parts(plan, &member.0) {
@@ -357,8 +360,10 @@ fn template(t: &Template, plan: &Plan, app: &App, opts: &Options<'_>, variables:
                 }
             }
         }
+        out.push_str(&lit(&std::mem::take(&mut pending)));
         push_interpolation(&mut out, &chunk);
     }
+    out.push_str(&lit(&pending));
     out
 }
 
