@@ -13,7 +13,7 @@
 edition = "2024"
 rust-version = "1.85.0"
 name = "saphyr-parser"
-version = "0.0.12"
+version = "0.4.1"
 authors = [
     "Ethiraric <ethiraric@gmail.com>",
     "David Aguilar <davvid@gmail.com>",
@@ -68,12 +68,32 @@ name = "basic"
 path = "tests/basic.rs"
 
 [[test]]
+name = "block_scalar_document_start"
+path = "tests/block_scalar_document_start.rs"
+
+[[test]]
+name = "block_scalar_trailing_whitespace"
+path = "tests/block_scalar_trailing_whitespace.rs"
+
+[[test]]
+name = "bom"
+path = "tests/bom.rs"
+
+[[test]]
 name = "closing_bracket"
 path = "tests/closing_bracket.rs"
 
 [[test]]
 name = "comment_intercepts_line"
 path = "tests/comment_intercepts_line.rs"
+
+[[test]]
+name = "compact_flow_pairs"
+path = "tests/compact_flow_pairs.rs"
+
+[[test]]
+name = "flow_explicit_key_tab"
+path = "tests/flow_explicit_key_tab.rs"
 
 [[test]]
 name = "fuzz"
@@ -102,6 +122,10 @@ path = "tests/span.rs"
 [[test]]
 name = "spec_test"
 path = "tests/spec_test.rs"
+
+[[test]]
+name = "tag_directives"
+path = "tests/tag_directives.rs"
 
 [[test]]
 name = "yaml-test-suite"

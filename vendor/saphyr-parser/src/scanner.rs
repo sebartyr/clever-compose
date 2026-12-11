@@ -22,7 +22,7 @@ use thiserror::Error;
 use crate::{
     char_traits::{
         as_hex, is_anchor_char, is_blank_or_breakz, is_break, is_breakz, is_flow, is_hex,
-        is_tag_char, is_uri_char,
+        is_tag_char, is_uri_char, is_yaml_non_break,
     },
     input::{Input, SkipTabs},
 };
@@ -62,11 +62,11 @@ pub enum ScalarStyle {
 /// A location in a yaml document.
 #[derive(Clone, Copy, PartialEq, Debug, Eq, Default)]
 pub struct Marker {
-    /// The index (in chars) in the input string.
+    /// The index (in characters) in the input string.
     index: usize,
     /// The line (1-indexed).
     line: usize,
-    /// The column (1-indexed).
+    /// The column (0-indexed, in characters).
     col: usize,
 }
 
@@ -77,19 +77,19 @@ impl Marker {
         Marker { index, line, col }
     }
 
-    /// Return the index (in bytes) of the marker in the source.
+    /// Return the index (in characters) of the marker in the source.
     #[must_use]
     pub fn index(&self) -> usize {
         self.index
     }
 
-    /// Return the line of the marker in the source.
+    /// Return the line (1-indexed) of the marker in the source.
     #[must_use]
     pub fn line(&self) -> usize {
         self.line
     }
 
-    /// Return the column of the marker in the source.
+    /// Return the column (0-indexed, in characters) of the marker in the source.
     #[must_use]
     pub fn col(&self) -> usize {
         self.col
@@ -203,6 +203,8 @@ pub enum TokenType<'input> {
     DocumentStart,
     /// The end of a YAML document (`...`).
     DocumentEnd,
+    /// A BOM at the start of a line.
+    ByteOrderMark,
     /// The start of a sequence block.
     ///
     /// Sequence blocks are arrays starting with a `-`.
@@ -457,20 +459,21 @@ pub struct Scanner<'input, T> {
     /// ```yaml
     /// [ : foo ] # { null: "foo" }
     /// ```
-    flow_mapping_started: bool,
-    /// An array of states, representing whether flow sequences have implicit mappings.
+    flow_mapping_started: Vec<bool>,
+    /// A state for each flow level; mappings use `None`, sequences track implicit pairs.
     ///
     /// When a flow mapping is possible (when encountering the first `[` or a `,` in a sequence),
     /// the state is set to [`Possible`].
     /// When we encounter the `:`, we know we are in an implicit mapping and can set the state to
     /// [`Inside`].
     ///
-    /// There is one entry in this [`Vec`] for each nested flow sequence that we are in.
-    /// The entries are created with the opening `]` and popped with the closing `]`.
+    /// Every nested flow collection occupies one entry, so delimiters inside a mapping
+    /// cannot terminate an outer sequence pair. Entries are pushed at `[` or `{`
+    /// and popped at their closing delimiter.
     ///
     /// [`Possible`]: ImplicitMappingState::Possible
     /// [`Inside`]: ImplicitMappingState::Inside
-    implicit_flow_mapping_states: Vec<ImplicitMappingState>,
+    implicit_flow_mapping_states: Vec<Option<ImplicitMappingState>>,
     /// If a plain scalar was terminated by a `#` comment on its line, we set this
     /// to detect an illegal multiline continuation on the following line.
     interrupted_plain_by_comment: Option<Marker>,
@@ -497,7 +500,7 @@ impl<T: Input + Clone> Clone for Scanner<'_, T> {
             tokens_parsed: self.tokens_parsed,
             token_available: self.token_available,
             leading_whitespace: self.leading_whitespace,
-            flow_mapping_started: self.flow_mapping_started,
+            flow_mapping_started: self.flow_mapping_started.clone(),
             implicit_flow_mapping_states: self.implicit_flow_mapping_states.clone(),
             interrupted_plain_by_comment: self.interrupted_plain_by_comment,
             buf_leading_break: self.buf_leading_break.clone(),
@@ -555,7 +558,7 @@ impl<'input, T: Input> Scanner<'input, T> {
             tokens_parsed: 0,
             token_available: false,
             leading_whitespace: true,
-            flow_mapping_started: false,
+            flow_mapping_started: vec![],
             implicit_flow_mapping_states: vec![],
             interrupted_plain_by_comment: None,
 
@@ -714,8 +717,24 @@ impl<'input, T: Input> Scanner<'input, T> {
         self.input.lookahead(4);
 
         if self.input.next_is_z() {
+            if self.input.peek_opt() == Some('\0') {
+                return Err(ScanError::new_str(self.mark, "found unprintable character"));
+            }
             self.fetch_stream_end()?;
             return Ok(());
+        }
+
+        // Only the parser knows whether a byte order mark at the start of a line is between
+        // documents. Anywhere else, it's inside one.
+        if self.input.next_char_is('\u{FEFF}') {
+            if self.mark.col == 0 && self.flow_level == 0 {
+                return self.fetch_byte_order_mark();
+            }
+
+            return Err(ScanError::new_str(
+                self.mark,
+                "a byte order mark must not appear inside a document",
+            ));
         }
 
         if self.mark.col == 0 {
@@ -871,7 +890,6 @@ impl<'input, T: Input> Scanner<'input, T> {
     /// one.
     fn skip_to_next_token(&mut self) -> ScanResult {
         loop {
-            // TODO(chenyh) BOM
             match self.input.look_ch() {
                 // Tabs may not be used as indentation.
                 // "Indentation" only exists as long as a block is started, but does not exist
@@ -937,7 +955,7 @@ impl<'input, T: Input> Scanner<'input, T> {
     /// Skip over YAML whitespace (` `, `\n`, `\r`).
     ///
     /// # Errors
-    /// This function returns an error if no whitespace was found.
+    /// This function returns an error if no whitespace was found and the input is not exhausted.
     fn skip_yaml_whitespace(&mut self) -> ScanResult {
         let mut need_whitespace = true;
         loop {
@@ -964,7 +982,7 @@ impl<'input, T: Input> Scanner<'input, T> {
             }
         }
 
-        if need_whitespace {
+        if need_whitespace && self.input.peek_opt().is_some() {
             Err(ScanError::new_str(self.mark(), "expected whitespace"))
         } else {
             Ok(())
@@ -975,6 +993,14 @@ impl<'input, T: Input> Scanner<'input, T> {
         let (n_bytes, result) = self.input.skip_ws_to_eol(skip_tabs);
         self.mark.col += n_bytes;
         self.mark.index += n_bytes;
+        // Skipping stops at a byte order mark. Unless it starts the line, it's inside a document.
+        if self.mark.col > 0 && self.input.look_ch() == '\u{FEFF}' {
+            return Err(ScanError::new_str(
+                self.mark,
+                "a byte order mark must not appear inside a document",
+            ));
+        }
+
         result.map_err(|msg| ScanError::new_str(self.mark, msg))
     }
 
@@ -1473,12 +1499,13 @@ impl<'input, T: Input> Scanner<'input, T> {
         let start_mark = self.mark;
         self.skip_non_blank();
 
-        if tok == TokenType::FlowMappingStart {
-            self.flow_mapping_started = true;
+        let mapping = tok == TokenType::FlowMappingStart;
+        self.flow_mapping_started.push(mapping);
+        self.implicit_flow_mapping_states.push(if mapping {
+            None
         } else {
-            self.implicit_flow_mapping_states
-                .push(ImplicitMappingState::Possible);
-        }
+            Some(ImplicitMappingState::Possible)
+        });
 
         self.skip_ws_to_eol(SkipTabs::Yes)?;
 
@@ -1500,9 +1527,11 @@ impl<'input, T: Input> Scanner<'input, T> {
 
         if matches!(tok, TokenType::FlowSequenceEnd) {
             self.end_implicit_mapping(self.mark);
-            // We are out exiting the flow sequence, nesting goes down 1 level.
-            self.implicit_flow_mapping_states.pop();
         }
+        // Both collection kinds occupy a flow level. A nested mapping must not
+        // expose an outer sequence's implicit pair to its comma or colon.
+        self.implicit_flow_mapping_states.pop();
+        self.flow_mapping_started.pop();
 
         let start_mark = self.mark;
         self.skip_non_blank();
@@ -1552,7 +1581,7 @@ impl<'input, T: Input> Scanner<'input, T> {
     fn decrease_flow_level(&mut self) {
         if self.flow_level > 0 {
             self.flow_level -= 1;
-            self.simple_keys.pop().unwrap();
+            self.simple_keys.pop();
         }
     }
 
@@ -1618,6 +1647,21 @@ impl<'input, T: Input> Scanner<'input, T> {
         Ok(())
     }
 
+    fn fetch_byte_order_mark(&mut self) -> ScanResult {
+        self.unroll_indent(-1);
+        self.remove_simple_key()?;
+
+        // Don't count BOMs as content.
+        let mark = self.mark;
+        self.input.skip();
+        self.mark.index += 1;
+        self.allow_simple_key();
+
+        self.tokens
+            .push_back(Token(Span::new(mark, self.mark), TokenType::ByteOrderMark));
+        Ok(())
+    }
+
     fn fetch_document_indicator(&mut self, t: TokenType<'input>) -> ScanResult {
         self.unroll_indent(-1);
         self.remove_simple_key()?;
@@ -1657,7 +1701,6 @@ impl<'input, T: Input> Scanner<'input, T> {
         let mut string = String::new();
         let mut leading_break = String::new();
         let mut trailing_breaks = String::new();
-        let mut chomping_break = String::new();
 
         // skip '|' or '>'
         self.skip_non_blank();
@@ -1715,7 +1758,7 @@ impl<'input, T: Input> Scanner<'input, T> {
 
         if self.input.next_is_break() {
             self.input.lookahead(2);
-            self.read_break(&mut chomping_break);
+            self.skip_break();
         }
 
         if self.input.look_ch() == '\t' {
@@ -1746,17 +1789,18 @@ impl<'input, T: Input> Scanner<'input, T> {
         // ```
         if self.input.next_is_z() {
             let contents = match chomping {
-                // We strip trailing linebreaks. Nothing remain.
-                Chomping::Strip => String::new(),
-                // There was no newline after the chomping indicator.
-                _ if self.mark.line == start_mark.line() => String::new(),
-                // We clip lines, and there was a newline after the chomping indicator.
-                // All other breaks are ignored.
-                Chomping::Clip => chomping_break,
-                // We keep lines. There was a newline after the chomping indicator but nothing
-                // else.
-                Chomping::Keep if trailing_breaks.is_empty() => chomping_break,
-                // Otherwise, the newline after chomping is ignored.
+                // The line break ending the header line is not content, so with no content lines
+                // there is nothing to strip or clip.
+                Chomping::Strip | Chomping::Clip => String::new(),
+                // We keep lines: only the breaks following the header line remain. An unterminated
+                // whitespace-only line still counts as a line.
+                Chomping::Keep
+                    if trailing_breaks.is_empty()
+                        && self.mark.line > start_mark.line()
+                        && self.mark.col > 0 =>
+                {
+                    "\n".into()
+                }
                 Chomping::Keep => trailing_breaks,
             };
             return Ok(Token(
@@ -1773,11 +1817,11 @@ impl<'input, T: Input> Scanner<'input, T> {
         }
 
         let mut line_buffer = String::with_capacity(100);
-        let start_mark = self.mark;
-        while self.mark.col == indent && !self.input.next_is_z() {
+        while self.mark.col == indent && is_yaml_non_break(self.input.peek()) {
             if indent == 0 {
+                // A document marker ends the scalar, whether it starts another document or not.
                 self.input.lookahead(4);
-                if self.input.next_is_document_end() {
+                if self.input.next_is_document_indicator() {
                     break;
                 }
             }
@@ -1801,9 +1845,11 @@ impl<'input, T: Input> Scanner<'input, T> {
 
             self.scan_block_scalar_content_line(&mut string, &mut line_buffer);
 
-            // break on EOF
+            // break unless the line ends with a line break, e.g., on EOF
             self.input.lookahead(2);
-            if self.input.next_is_z() {
+            if !self.input.next_is_break() {
+                // The end of the input ends the content line as a line break would.
+                leading_break.push('\n');
                 break;
             }
 
@@ -1811,17 +1857,17 @@ impl<'input, T: Input> Scanner<'input, T> {
 
             // Eat the following indentation spaces and line breaks.
             self.skip_block_scalar_indent(indent, &mut trailing_breaks);
+
+            // A last line holding the full indentation and ended by the end of the input is an
+            // empty line.
+            if self.input.next_is_z() && self.mark.col >= indent.max(1) {
+                trailing_breaks.push('\n');
+            }
         }
 
         // Chomp the tail.
         if chomping != Chomping::Strip {
             string.push_str(&leading_break);
-            // If we had reached an eof but the last character wasn't an end-of-line, check if the
-            // last line was indented at least as the rest of the scalar, then we need to consider
-            // there is a newline.
-            if self.input.next_is_z() && self.mark.col >= indent.max(1) {
-                string.push('\n');
-            }
         }
 
         if chomping == Chomping::Keep {
@@ -1845,7 +1891,7 @@ impl<'input, T: Input> Scanner<'input, T> {
     /// line. This function does not consume the line break character(s) after the line.
     fn scan_block_scalar_content_line(&mut self, string: &mut String, line_buffer: &mut String) {
         // Start by evaluating characters in the buffer.
-        while !self.input.buf_is_empty() && !self.input.next_is_breakz() {
+        while !self.input.buf_is_empty() && is_yaml_non_break(self.input.peek()) {
             string.push(self.input.peek());
             // We may technically skip non-blank characters. However, the only distinction is
             // to determine what is leading whitespace and what is not. Here, we read the
@@ -2287,7 +2333,11 @@ impl<'input, T: Input> Scanner<'input, T> {
                 break;
             }
 
-            if self.flow_level > 0 && self.input.peek() == '-' && is_flow(self.input.peek_nth(1)) {
+            if self.flow_level > 0
+                && string.is_empty()
+                && self.input.peek() == '-'
+                && is_flow(self.input.peek_nth(1))
+            {
                 return Err(ScanError::new_str(
                     self.mark,
                     "plain scalar cannot start with '-' followed by ,[]{}",
@@ -2429,9 +2479,9 @@ impl<'input, T: Input> Scanner<'input, T> {
                 TokenType::BlockMappingStart,
                 start_mark,
             );
-        } else {
+        } else if let Some(mapping_started) = self.flow_mapping_started.last_mut() {
             // The scanner, upon emitting a `Key`, will prepend a `MappingStart` event.
-            self.flow_mapping_started = true;
+            *mapping_started = true;
         }
 
         self.remove_simple_key()?;
@@ -2443,12 +2493,18 @@ impl<'input, T: Input> Scanner<'input, T> {
         }
 
         self.skip_non_blank();
-        self.skip_yaml_whitespace()?;
-        if self.input.peek() == '\t' {
-            return Err(ScanError::new_str(
-                self.mark(),
-                "tabs disallowed in this context",
-            ));
+        if self.flow_level == 0 {
+            self.skip_yaml_whitespace()?;
+            if self.input.peek() == '\t' {
+                return Err(ScanError::new_str(
+                    self.mark(),
+                    "tabs disallowed in this context",
+                ));
+            }
+        } else {
+            // In a flow collection, `?` is separated from its key like any other flow token,
+            // tabs included.
+            self.skip_to_next_token()?;
         }
         self.tokens
             .push_back(Token(Span::new(start_mark, self.mark), TokenType::Key));
@@ -2488,19 +2544,32 @@ impl<'input, T: Input> Scanner<'input, T> {
 
     /// Fetch a value from a mapping (after a `:`).
     fn fetch_value(&mut self) -> ScanResult {
-        let sk = self.simple_keys.last().unwrap().clone();
+        let sk = self
+            .simple_keys
+            .last()
+            .cloned()
+            .ok_or_else(|| ScanError::new_str(self.mark, "simple key expected"))?;
         let start_mark = self.mark;
-        let is_implicit_flow_mapping =
-            !self.implicit_flow_mapping_states.is_empty() && !self.flow_mapping_started;
-        if is_implicit_flow_mapping {
-            *self.implicit_flow_mapping_states.last_mut().unwrap() = ImplicitMappingState::Inside;
-        }
+        let is_implicit_flow_mapping = if let (Some(Some(implicit_mapping)), Some(false)) = (
+            self.implicit_flow_mapping_states.last_mut(),
+            self.flow_mapping_started.last(),
+        ) {
+            *implicit_mapping = ImplicitMappingState::Inside;
+            true
+        } else {
+            false
+        };
 
         // Skip over ':'.
         self.skip_non_blank();
-        if self.input.look_ch() == '\t'
-            && !self.skip_ws_to_eol(SkipTabs::Yes)?.has_valid_yaml_ws()
-            && (self.input.peek() == '-' || self.input.next_is_alpha())
+        // Only a flow node may follow tabs (YAML 1.2.2, 8.2.3), so reject a block sequence here
+        // and keep a block mapping from starting on this line below.
+        let tab_separated = self.input.look_ch() == '\t'
+            && !self.skip_ws_to_eol(SkipTabs::Yes)?.has_valid_yaml_ws();
+        self.input.lookahead(2);
+        if tab_separated
+            && self.input.next_char_is('-')
+            && is_blank_or_breakz(self.input.peek_nth(1))
         {
             return Err(ScanError::new_str(
                 self.mark,
@@ -2534,7 +2603,10 @@ impl<'input, T: Input> Scanner<'input, T> {
             );
             self.roll_one_col_indent();
 
-            self.simple_keys.last_mut().unwrap().possible = false;
+            self.simple_keys
+                .last_mut()
+                .ok_or_else(|| ScanError::new_str(self.mark, "simple key expected"))?
+                .possible = false;
             self.disallow_simple_key();
         } else {
             if is_implicit_flow_mapping {
@@ -2559,7 +2631,7 @@ impl<'input, T: Input> Scanner<'input, T> {
             }
             self.roll_one_col_indent();
 
-            if self.flow_level == 0 {
+            if self.flow_level == 0 && !tab_separated {
                 self.allow_simple_key();
             } else {
                 self.disallow_simple_key();
@@ -2675,7 +2747,10 @@ impl<'input, T: Input> Scanner<'input, T> {
     }
 
     fn remove_simple_key(&mut self) -> ScanResult {
-        let last = self.simple_keys.last_mut().unwrap();
+        let last = self
+            .simple_keys
+            .last_mut()
+            .ok_or_else(|| ScanError::new_str(self.mark, "simple key expected"))?;
         if last.possible && last.required {
             return Err(ScanError::new_str(self.mark, "simple key expected"));
         }
@@ -2695,9 +2770,12 @@ impl<'input, T: Input> Scanner<'input, T> {
     ///
     /// [`implicit_flow_mapping_states`]: Self::implicit_flow_mapping_states
     fn end_implicit_mapping(&mut self, mark: Marker) {
-        if let Some(implicit_mapping) = self.implicit_flow_mapping_states.last_mut() {
+        if let (Some(Some(implicit_mapping)), Some(mapping_started)) = (
+            self.implicit_flow_mapping_states.last_mut(),
+            self.flow_mapping_started.last_mut(),
+        ) {
             if *implicit_mapping == ImplicitMappingState::Inside {
-                self.flow_mapping_started = false;
+                *mapping_started = false;
                 *implicit_mapping = ImplicitMappingState::Possible;
                 self.tokens
                     .push_back(Token(Span::empty(mark), TokenType::FlowMappingEnd));

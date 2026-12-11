@@ -1,6 +1,6 @@
 # Dépendances vendorisées
 
-## saphyr-parser 0.0.12
+## saphyr-parser 0.4.1
 
 Copie de la crate publiée, avec un seul changement dans `src/scanner.rs`
 (`fetch_next_token`) : la vérification d'indentation est désactivée en

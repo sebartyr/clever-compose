@@ -144,8 +144,8 @@ fn test_issue1() {
             Event::DocumentStart(false),
             Event::SequenceStart(0, None),
             Event::MappingStart(0, None),
-            Event::Scalar("~".into(), ScalarStyle::Plain, 0, None),
-            Event::Scalar("~".into(), ScalarStyle::Plain, 0, None),
+            Event::Scalar("".into(), ScalarStyle::Plain, 0, None),
+            Event::Scalar("".into(), ScalarStyle::Plain, 0, None),
             Event::MappingEnd,
             Event::SequenceEnd,
             Event::DocumentEnd,
@@ -161,11 +161,11 @@ fn test_issue1() {
             Event::DocumentStart(false),
             Event::SequenceStart(0, None),
             Event::MappingStart(0, None),
-            Event::Scalar("~".into(), ScalarStyle::Plain, 0, None),
+            Event::Scalar("".into(), ScalarStyle::Plain, 0, None),
             Event::SequenceStart(0, None),
             Event::MappingStart(0, None),
-            Event::Scalar("~".into(), ScalarStyle::Plain, 0, None),
-            Event::Scalar("~".into(), ScalarStyle::Plain, 0, None),
+            Event::Scalar("".into(), ScalarStyle::Plain, 0, None),
+            Event::Scalar("".into(), ScalarStyle::Plain, 0, None),
             Event::MappingEnd,
             Event::SequenceEnd,
             Event::MappingEnd,
@@ -194,7 +194,7 @@ fn test_issue1() {
             Event::SequenceStart(0, None),
             Event::MappingStart(0, None),
             Event::Scalar("b".into(), ScalarStyle::Plain, 0, None),
-            Event::Scalar("~".into(), ScalarStyle::Plain, 0, None),
+            Event::Scalar("".into(), ScalarStyle::Plain, 0, None),
             Event::MappingEnd,
             Event::SequenceEnd,
             // No `MappingEnd` here.
@@ -370,7 +370,7 @@ fn test_issue37() {
             (Event::MappingStart(0, None),                                                Span::new(Marker::new(8, 2, 4), Marker::new(8, 2, 4))),
             (Event::Scalar("hash_block_null_value".into(), ScalarStyle::Plain, 0, None),  Span::new(Marker::new(8, 2, 4), Marker::new(29, 2, 25))),
 
-            (Event::Scalar("~".into(), ScalarStyle::Plain, 0, None),                      Span::new(Marker::new(29, 2, 25), Marker::new(29, 2, 25))),
+            (Event::Scalar("".into(), ScalarStyle::Plain, 0, None),                      Span::new(Marker::new(29, 2, 25), Marker::new(29, 2, 25))),
 
             (Event::Scalar("hash_flow".into(), ScalarStyle::Plain, 0, None),              Span::new(Marker::new(35, 3, 4), Marker::new(44, 3, 13))),
             (Event::MappingStart(0, None),                                                Span::new(Marker::new(46, 3, 15), Marker::new(47, 3, 16))),
@@ -380,7 +380,7 @@ fn test_issue37() {
             (Event::Scalar("array_block_null_value".into(), ScalarStyle::Plain, 0, None), Span::new(Marker::new(79, 4, 4), Marker::new(101, 4, 26))),
             (Event::SequenceStart(0, None),                                               Span::new(Marker::new(109, 5, 6), Marker::new(109, 5, 6))),
 
-            (Event::Scalar("~".into(), ScalarStyle::Plain, 0, None),                      Span::new(Marker::new(110, 5, 7), Marker::new(110, 5, 7))),
+            (Event::Scalar("".into(), ScalarStyle::Plain, 0, None),                      Span::new(Marker::new(110, 5, 7), Marker::new(110, 5, 7))),
 
             (Event::Scalar("~".into(), ScalarStyle::Plain, 0, None),                                 Span::new(Marker::new(119, 6, 8), Marker::new(120, 6, 9))),
             (Event::Scalar("null".into(), ScalarStyle::Plain, 0, None),                              Span::new(Marker::new(129, 7, 8), Marker::new(133, 7, 12))),
@@ -393,7 +393,7 @@ fn test_issue37() {
             (Event::Scalar("indentless_array_block_null_value".into(), ScalarStyle::Plain, 0, None), Span::new(Marker::new(175, 9, 4), Marker::new(208, 9, 37))),
             (Event::SequenceStart(0, None),                                                          Span::new(Marker::new(215, 10, 5), Marker::new(215, 10, 5))),
 
-            (Event::Scalar("~".into(), ScalarStyle::Plain, 0, None),    Span::new(Marker::new(215, 10, 5), Marker::new(215, 10, 5))),
+            (Event::Scalar("".into(), ScalarStyle::Plain, 0, None),    Span::new(Marker::new(215, 10, 5), Marker::new(215, 10, 5))),
 
             (Event::Scalar("~".into(), ScalarStyle::Plain, 0, None),    Span::new(Marker::new(222, 11, 6), Marker::new(223, 11, 7))),
             (Event::Scalar("null".into(), ScalarStyle::Plain, 0, None), Span::new(Marker::new(230, 12, 6), Marker::new(234, 12, 10))),
@@ -433,4 +433,74 @@ fn test_issue84() {
             Event::StreamEnd,
         ]
     );
+}
+
+#[test]
+fn test_raw_nul_truncates_document() {
+    for s in [
+        "key: a\0b\n",
+        "key: a\0b\nother: c\n",
+        "k\0ey: a\n",
+        "# note\0\nkey: a\n",
+    ] {
+        assert!(run_parser(s).is_err(), "expected an error for {s:?}");
+    }
+}
+
+#[test]
+fn test_escaped_nul_is_preserved() {
+    let events = run_parser(r#"key: "a\0b""#).unwrap();
+    assert!(events.contains(&Event::Scalar(
+        "a\0b".into(),
+        ScalarStyle::DoubleQuoted,
+        0,
+        None
+    )));
+}
+
+#[test]
+fn test_empty_block_scalar_at_eof_is_empty() {
+    // YAML 1.2.2, 8.1.1.2: the line break ending the header is not content.
+    for (s, style) in [
+        ("a: |\n", ScalarStyle::Literal),
+        ("a: >\n", ScalarStyle::Folded),
+        ("a: |+\n", ScalarStyle::Literal),
+        ("a: |-\n", ScalarStyle::Literal),
+        ("a: |", ScalarStyle::Literal),
+        ("- |\n", ScalarStyle::Literal),
+        ("a: |\nb: 1\n", ScalarStyle::Literal),
+    ] {
+        let events = run_parser(s).unwrap();
+        assert!(
+            events.contains(&Event::Scalar("".into(), style, 0, None)),
+            "expected an empty scalar for {s:?}, got {events:?}"
+        );
+    }
+}
+
+#[test]
+fn test_explicit_key_at_eof() {
+    // `b-comment` may be the end of the input (YAML 1.2.2, 6.6), so nothing needs to follow `?`.
+    for (s, with_break) in [("?", "?\n"), ("- ?", "- ?\n")] {
+        assert_eq!(run_parser(s).unwrap(), run_parser(with_break).unwrap());
+    }
+    assert!(run_parser("?\0").is_err());
+}
+
+#[test]
+fn test_tab_after_value_indicator() {
+    // A tab may separate `:` from a flow node (YAML 1.2.2, 8.2.3), but not from a block collection.
+    for (tab, space) in [
+        ("a:\tb", "a: b"),
+        ("a:\t-1", "a: -1"),
+        ("- a:\tb", "- a: b"),
+        ("{a:\tb}", "{a: b}"),
+        ("[a:\tb]", "[a: b]"),
+        ("? a\n:\tb", "? a\n: b"),
+    ] {
+        assert_eq!(run_parser(tab).unwrap(), run_parser(space).unwrap());
+    }
+    for s in ["a:\t- b", "? a\n:\t- b", "? a\n:\tb: c", "? a\n:\t&x b: c"] {
+        assert!(run_parser(s).is_err(), "expected an error for {s:?}");
+    }
 }

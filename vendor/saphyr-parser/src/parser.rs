@@ -135,8 +135,7 @@ impl Display for Tag {
 impl<'input> Event<'input> {
     /// Create an empty scalar.
     fn empty_scalar() -> Self {
-        // a null scalar
-        Event::Scalar("~".into(), ScalarStyle::Plain, 0, None)
+        Event::Scalar(Cow::default(), ScalarStyle::Plain, 0, None)
     }
 
     /// Create an empty scalar with the given anchor.
@@ -674,7 +673,7 @@ impl<'input, T: Input> Parser<'input, T> {
     where
         'input: 'a,
     {
-        while let TokenType::DocumentEnd = self.peek_token()?.1 {
+        while let TokenType::DocumentEnd | TokenType::ByteOrderMark = self.peek_token()?.1 {
             self.skip();
         }
 
@@ -709,8 +708,8 @@ impl<'input, T: Input> Parser<'input, T> {
 
     fn parser_process_directives(&mut self) -> Result<(), ScanError> {
         let mut version_directive_received = false;
+        let mut tags = BTreeMap::new();
         loop {
-            let mut tags = BTreeMap::new();
             match self.peek_token()? {
                 Token(span, TokenType::VersionDirective(_, _)) => {
                     // XXX parsing with warning according to spec
@@ -740,9 +739,9 @@ impl<'input, T: Input> Parser<'input, T> {
                 }
                 _ => break,
             }
-            self.tags = tags;
             self.skip();
         }
+        self.tags.extend(tags);
         Ok(())
     }
 
@@ -758,6 +757,10 @@ impl<'input, T: Input> Parser<'input, T> {
                 self.skip();
                 Ok((Event::DocumentStart(true), mark))
             }
+            Token(span, TokenType::ByteOrderMark) => Err(ScanError::new_str(
+                span.start,
+                "a byte order mark must not appear inside a document",
+            )),
             Token(span, _) => Err(ScanError::new_str(
                 span.start,
                 "did not find expected <document start>",
@@ -777,6 +780,7 @@ impl<'input, T: Input> Parser<'input, T> {
                 | TokenType::ReservedDirective(..)
                 | TokenType::DocumentStart
                 | TokenType::DocumentEnd
+                | TokenType::ByteOrderMark
                 | TokenType::StreamEnd,
             ) => {
                 self.pop_state();
@@ -791,6 +795,25 @@ impl<'input, T: Input> Parser<'input, T> {
     where
         'input: 'a,
     {
+        // A byte order mark ends the document, and only more byte order marks, comments, or
+        // document markers may follow it (see 9.2. Streams). Anything else is rejected when the
+        // next document starts anyway, but checking here points the error at the byte order mark.
+        if let Token(span, TokenType::ByteOrderMark) = *self.peek_token()? {
+            while let TokenType::ByteOrderMark = self.peek_token()?.1 {
+                self.skip();
+            }
+
+            match self.peek_token()?.1 {
+                TokenType::DocumentStart | TokenType::DocumentEnd | TokenType::StreamEnd => {}
+                _ => {
+                    return Err(ScanError::new_str(
+                        span.start,
+                        "a byte order mark must not appear inside a document",
+                    ));
+                }
+            }
+        }
+
         let mut explicit_end = false;
         let span: Span = match *self.peek_token()? {
             Token(span, TokenType::DocumentEnd) => {
@@ -807,17 +830,27 @@ impl<'input, T: Input> Parser<'input, T> {
         if explicit_end {
             self.state = State::ImplicitDocumentStart;
         } else {
-            if let Token(
-                span,
-                TokenType::VersionDirective(..)
-                | TokenType::TagDirective(..)
-                | TokenType::ReservedDirective(..),
-            ) = *self.peek_token()?
-            {
-                return Err(ScanError::new_str(
-                    span.start,
-                    "missing explicit document end marker before directive",
-                ));
+            match *self.peek_token()? {
+                Token(
+                    span,
+                    TokenType::VersionDirective(..)
+                    | TokenType::TagDirective(..)
+                    | TokenType::ReservedDirective(..),
+                ) => {
+                    return Err(ScanError::new_str(
+                        span.start,
+                        "missing explicit document end marker before directive",
+                    ));
+                }
+                Token(_, TokenType::DocumentStart | TokenType::StreamEnd) => {}
+                // Detect invalid trailing content immediately rather than deferring the error into
+                // the next document.
+                Token(span, _) => {
+                    return Err(ScanError::new_str(
+                        span.start,
+                        "did not find expected <document start>",
+                    ));
+                }
             }
             self.state = State::DocumentStart;
         }
@@ -843,6 +876,8 @@ impl<'input, T: Input> Parser<'input, T> {
     {
         let mut anchor_id = 0;
         let mut tag = None;
+        let start_mark = self.peek_token()?.0.start;
+        let mut end_mark = start_mark;
         match *self.peek_token()? {
             Token(_, TokenType::Alias(_)) => {
                 self.pop_state();
@@ -862,9 +897,11 @@ impl<'input, T: Input> Parser<'input, T> {
             Token(_, TokenType::Anchor(_)) => {
                 if let Token(span, TokenType::Anchor(name)) = self.fetch_token() {
                     anchor_id = self.register_anchor(name, &span);
+                    end_mark = span.end;
                     if let TokenType::Tag(..) = self.peek_token()?.1 {
-                        if let TokenType::Tag(handle, suffix) = self.fetch_token().1 {
+                        if let Token(mark, TokenType::Tag(handle, suffix)) = self.fetch_token() {
                             tag = Some(self.resolve_tag(span, &handle, suffix)?);
+                            end_mark = mark.end;
                         } else {
                             unreachable!()
                         }
@@ -876,9 +913,11 @@ impl<'input, T: Input> Parser<'input, T> {
             Token(mark, TokenType::Tag(..)) => {
                 if let TokenType::Tag(handle, suffix) = self.fetch_token().1 {
                     tag = Some(self.resolve_tag(mark, &handle, suffix)?);
+                    end_mark = mark.end;
                     if let TokenType::Anchor(_) = &self.peek_token()?.1 {
                         if let Token(mark, TokenType::Anchor(name)) = self.fetch_token() {
                             anchor_id = self.register_anchor(name, &mark);
+                            end_mark = mark.end;
                         } else {
                             unreachable!()
                         }
@@ -889,45 +928,48 @@ impl<'input, T: Input> Parser<'input, T> {
             }
             _ => {}
         }
-        match *self.peek_token()? {
+        let (event, end_mark) = match *self.peek_token()? {
             Token(mark, TokenType::BlockEntry) if indentless_sequence => {
                 self.state = State::IndentlessSequenceEntry;
-                Ok((Event::SequenceStart(anchor_id, tag), mark))
+                (Event::SequenceStart(anchor_id, tag), mark.end)
             }
             Token(_, TokenType::Scalar(..)) => {
                 self.pop_state();
                 if let Token(mark, TokenType::Scalar(style, v)) = self.fetch_token() {
-                    Ok((Event::Scalar(v, style, anchor_id, tag), mark))
+                    (Event::Scalar(v, style, anchor_id, tag), mark.end)
                 } else {
                     unreachable!()
                 }
             }
             Token(mark, TokenType::FlowSequenceStart) => {
                 self.state = State::FlowSequenceFirstEntry;
-                Ok((Event::SequenceStart(anchor_id, tag), mark))
+                (Event::SequenceStart(anchor_id, tag), mark.end)
             }
             Token(mark, TokenType::FlowMappingStart) => {
                 self.state = State::FlowMappingFirstKey;
-                Ok((Event::MappingStart(anchor_id, tag), mark))
+                (Event::MappingStart(anchor_id, tag), mark.end)
             }
             Token(mark, TokenType::BlockSequenceStart) if block => {
                 self.state = State::BlockSequenceFirstEntry;
-                Ok((Event::SequenceStart(anchor_id, tag), mark))
+                (Event::SequenceStart(anchor_id, tag), mark.end)
             }
             Token(mark, TokenType::BlockMappingStart) if block => {
                 self.state = State::BlockMappingFirstKey;
-                Ok((Event::MappingStart(anchor_id, tag), mark))
+                (Event::MappingStart(anchor_id, tag), mark.end)
             }
             // ex 7.2, an empty scalar can follow a secondary tag
-            Token(mark, _) if tag.is_some() || anchor_id > 0 => {
+            Token(..) if tag.is_some() || anchor_id > 0 => {
                 self.pop_state();
-                Ok((Event::empty_scalar_with_anchor(anchor_id, tag), mark))
+                (Event::empty_scalar_with_anchor(anchor_id, tag), end_mark)
             }
-            Token(span, _) => Err(ScanError::new_str(
-                span.start,
-                "while parsing a node, did not find expected node content",
-            )),
-        }
+            Token(span, _) => {
+                return Err(ScanError::new_str(
+                    span.start,
+                    "while parsing a node, did not find expected node content",
+                ));
+            }
+        };
+        Ok((event, Span::new(start_mark, end_mark)))
     }
 
     fn block_mapping_key<'a>(&mut self, first: bool) -> ParseResult<'a>

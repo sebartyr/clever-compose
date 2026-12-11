@@ -82,6 +82,22 @@ comportement :
 Non retenus, voulus par la conception : identifiants du serveur prêtés aux
 requêtes loopback (§3), `.env` poussé dans les assets.
 
+## Mise à jour des dépendances (11/12/2026)
+
+- Rust : `cargo update` (versions compatibles) ; `saphyr`/`saphyr-parser`
+  0.0.12 → 0.4.1 sans changement de code, `vendor/saphyr-parser` recopié
+  depuis 0.4.1 avec le même patch (`clever-compose :` dans `scanner.rs`,
+  la vérification d'indentation y est toujours stricte en contexte flow).
+  Restent volontairement : `reqwest` 0.12 (celle d'`oauth10a` 3.0.0, la
+  dernière), `git2` 0.22 et `libc` 1.0 (préversions).
+- Front : Vite 8, `@vitejs/plugin-vue` 6.1, `vue-tsc` 3.4,
+  `@clevercloud/components` 28 (attributs, événements et slots des neuf
+  composants utilisés identiques à la 26, comparé sur `custom-elements.json`),
+  `@types/node` ajouté (types du proxy de Vite 8). TypeScript reste en 5.9 :
+  `vue-tsc` ne fonctionne pas avec TypeScript 7. Corrigé au passage :
+  `@cc-requestimplicitsubmit` (événement inexistant) remplacé par
+  `@cc-request-submit` sur le champ de clé API.
+
 ## Références
 
 - [clever-kubernetes-operator](https://github.com/CleverCloud/clever-kubernetes-operator) :

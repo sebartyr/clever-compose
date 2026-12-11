@@ -20,8 +20,8 @@ cc-compose-model = { path = "crates/cc-compose-model" }
 serde = { version = "1", default-features = false, features = ["derive", "std"] }
 serde_json = { version = "1", default-features = false, features = ["std"] }
 indexmap = { version = "2", features = ["serde"] }
-saphyr = "0.0.12"
-saphyr-parser = "0.0.12"
+saphyr = "0.4.1"
+saphyr-parser = "0.4.1"
 thiserror = "2"
 jsonschema = { version = "0.65", default-features = false }
 sha2 = "0.11"

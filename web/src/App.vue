@@ -354,7 +354,7 @@ watch(current, () => { sideOpen.value = false; });
       <div slot="content" class="login-body">
         <p>Ce serveur exige une clé (<code>--api-key</code>). Elle reste dans cet onglet.</p>
         <cc-notice v-if="key.error" intent="danger" :message="key.error"></cc-notice>
-        <cc-input-text label="Clé" :secret="true" :value="key.value" @cc-input="(e: CustomEvent) => key.value = e.detail" @cc-requestimplicitsubmit="submitKey"></cc-input-text>
+        <cc-input-text label="Clé" :secret="true" :value="key.value" @cc-input="(e: CustomEvent) => key.value = e.detail" @cc-request-submit="submitKey"></cc-input-text>
         <p><cc-button :primary="true" :disabled="!key.value.trim()" title="Vérifie la clé auprès du serveur" @cc-click="submitKey">Continuer</cc-button></p>
       </div>
     </cc-block>
