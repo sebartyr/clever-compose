@@ -267,17 +267,34 @@ pub fn emit(plan: &Plan, opts: &Options<'_>, diags: &mut Diagnostics) -> J {
     })
 }
 
-/// Un template du plan en chaîne Terraform : littéraux échappés (`${` et
-/// `%{` seulement, HCL laisse tel quel un `$$` ou `%%` isolé), références
-/// interpolées.
+/// Texte littéral en gabarit HCL : `${` et `%{` échappés (HCL laisse tel
+/// quel un `$$` ou `%%` isolé). Suivi d'une interpolation (`${…}` ou
+/// `$${…}`), un `$` final formerait avec elle un échappement `$${` : les `$`
+/// finaux passent alors par `${"$"}`.
+fn hcl_literal(s: &str, followed: bool) -> String {
+    let escaped = s.replace("${", "$${").replace("%{", "%%{");
+    if !followed {
+        return escaped;
+    }
+    let body = escaped.trim_end_matches('$');
+    let mut out = body.to_string();
+    for _ in body.len()..escaped.len() {
+        out.push_str("${\"$\"}");
+    }
+    out
+}
+
+/// Un template du plan en chaîne Terraform : littéraux échappés
+/// ([`hcl_literal`]), références interpolées.
 fn template(t: &Template, plan: &Plan, app: &App, opts: &Options<'_>, variables: &mut Map<String, J>) -> String {
     let mut out = String::new();
-    for seg in &t.0 {
+    let shim = t.expanded_by_shim();
+    for (i, seg) in t.0.iter().enumerate() {
         match seg {
             Segment::Literal(s) => {
                 // Valeur expansée par le shim : `$` doublés (`$$` → `$`) avant l'échappement Terraform.
-                let s = if t.expanded_by_shim() { cc_compose_model::shim::escape_expansion(s) } else { s.clone() };
-                out.push_str(&s.replace("${", "$${").replace("%{", "%%{"));
+                let s = if shim { cc_compose_model::shim::escape_expansion(s) } else { s.clone() };
+                out.push_str(&hcl_literal(&s, i + 1 < t.0.len()));
             }
             Segment::Ref(Reference::MemberFqdn { member }) => match member_parts(plan, &member.0) {
                 Some((MemberKind::App, service, net)) => out.push_str(&format!("${{clevercloud_docker.{}.id}}.m.${{clevercloud_networkgroup.{}.id}}.cc-ng.cloud", ident(&service), ident(&net))),
@@ -307,12 +324,14 @@ fn template(t: &Template, plan: &Plan, app: &App, opts: &Options<'_>, variables:
                     Some(SecretSource::File { path }) => {
                         let abs = opts.project_dir.join(path.trim_start_matches("./"));
                         let rel = pathdiff(&abs, opts.out_dir);
-                        out.push_str(&format!("${{file(\"${{path.module}}/{rel}\")}}"));
+                        let file = format!("file(\"${{path.module}}/{rel}\")");
+                        // Expansée par le shim : `$` doublés, comme `resolve`.
+                        out.push_str(&if shim { format!("${{replace({file}, \"$\", \"$$\")}}") } else { format!("${{{file}}}") });
                     }
                     Some(SecretSource::Environment { var }) => {
                         let vname = format!("secret_{}", ident(&var.to_lowercase()));
                         variables.entry(vname.clone()).or_insert(json!({ "type": "string", "sensitive": true, "description": format!("Valeur du secret `{name}` (variable d'environnement {var} au moment du up)") }));
-                        out.push_str(&format!("${{var.{vname}}}"));
+                        out.push_str(&if shim { format!("${{replace(var.{vname}, \"$\", \"$$\")}}") } else { format!("${{var.{vname}}}") });
                     }
                     None => out.push_str(&format!("<secret {name}>")),
                 }
@@ -371,5 +390,21 @@ fn check_attrs(schema: &J, resource: &str, attrs: &[&str], diags: &mut Diagnosti
         if block["attributes"].get(*a).is_none() && block["block_types"].get(*a).is_none() {
             diags.push(Diagnostic::error("terraform-schema", format!("attribut `{a}` absent de `{resource}` dans le schéma embarqué du provider : émetteur à mettre à jour")));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::hcl_literal;
+
+    /// Résultats vérifiés avec `tofu` : `p$5` reste `p$5`, et un `$` final
+    /// suivi d'une interpolation ne l'échappe pas.
+    #[test]
+    fn hcl_literals_escape_only_template_introductions() {
+        assert_eq!(hcl_literal("p$5 %d", false), "p$5 %d");
+        assert_eq!(hcl_literal("${X} %{if}", false), "$${X} %%{if}");
+        assert_eq!(hcl_literal("a$", false), "a$");
+        assert_eq!(hcl_literal("a$$", true), "a${\"$\"}${\"$\"}");
+        assert_eq!(hcl_literal("${", true), "$${");
     }
 }

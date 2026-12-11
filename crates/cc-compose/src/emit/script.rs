@@ -37,7 +37,11 @@ fn template(t: &Template, plan: &Plan, app: &App, project_rel: &str) -> String {
             // Expansée par le shim au démarrage : littérale.
             Segment::Ref(Reference::AddonEnv { var, .. }) => out.push_str(&sq(&format!("${{{var}}}"))),
             Segment::Ref(Reference::Secret { name }) => match app.secrets.iter().find(|s| &s.name == name).map(|s| &s.source) {
+                // Valeur expansée par le shim : `$` doublés, comme `resolve`
+                // (`set -u` arrête le script sur une variable absente).
+                Some(SecretSource::File { path }) if t.expanded_by_shim() => out.push_str(&format!("\"$(sed 's/\\$/$$/g' {})\"", sq(&format!("{project_rel}/{}", path.trim_start_matches("./"))))),
                 Some(SecretSource::File { path }) => out.push_str(&format!("\"$(cat {})\"", sq(&format!("{project_rel}/{}", path.trim_start_matches("./"))))),
+                Some(SecretSource::Environment { var }) if t.expanded_by_shim() => out.push_str(&format!("\"${{{var}//\\$/\\$\\$}}\"")),
                 Some(SecretSource::Environment { var }) => out.push_str(&format!("\"${{{var}:?variable {var} requise pour le secret {name}}}\"")),
                 None => out.push_str(&sq(&format!("<secret {name}>"))),
             },
