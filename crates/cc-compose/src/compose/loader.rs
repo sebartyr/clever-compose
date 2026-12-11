@@ -8,6 +8,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path as FsPath, PathBuf};
+use std::rc::Rc;
 
 use indexmap::IndexMap;
 
@@ -32,8 +33,10 @@ pub struct Loader<'a> {
     pub warnings: Vec<Diagnostic>,
     /// Répertoire du projet, pour afficher les fichiers relativement.
     root: PathBuf,
-    /// Bases `extends` déjà chargées, par fichier.
-    extends_cache: HashMap<PathBuf, IndexMap<String, Node>>,
+    /// Bases `extends` déjà chargées, par fichier. Valable pour un appel de
+    /// `load_model` seulement, où l'environnement d'interpolation est fixe
+    /// (compose-go `withExtendsCache`) : un projet inclus a le sien.
+    extends_cache: HashMap<PathBuf, Rc<IndexMap<String, Node>>>,
 }
 
 type LoadResult<T> = Result<T, Diagnostic>;
@@ -45,12 +48,19 @@ impl<'a> Loader<'a> {
 
     /// `loadYamlModel` : tous les fichiers de `config`, fusionnés.
     pub fn load_model(&mut self, config: &Config, included: &[PathBuf]) -> LoadResult<Node> {
+        let outer = std::mem::take(&mut self.extends_cache);
+        let dict = self.load_files(config, included);
+        self.extends_cache = outer;
+        let dict = transform::set_defaults(dict?)?;
+        paths::resolve(dict, &config.working_dir, config.confine.as_deref())
+    }
+
+    fn load_files(&mut self, config: &Config, included: &[PathBuf]) -> LoadResult<Node> {
         let mut dict = Node::new(Default::default(), Value::Map(IndexMap::new()));
         for file in &config.files {
             dict = self.load_file(file, config, dict, included, &mut Vec::new())?;
         }
-        let dict = transform::set_defaults(dict)?;
-        paths::resolve(dict, &config.working_dir, config.confine.as_deref())
+        Ok(dict)
     }
 
     /// Un fichier lu par le chargeur (compose, include, extends, env) doit
@@ -135,10 +145,12 @@ impl<'a> Loader<'a> {
                 Some(d) => abs_join(&config.working_dir, d),
                 None => abs[0].parent().map(FsPath::to_path_buf).unwrap_or_else(|| config.working_dir.clone()),
             };
-            if included.contains(&abs[0]) {
+            // Chaque fichier de la liste est chargé avec la même chaîne : un
+            // seul qui y figure déjà suffit à boucler.
+            if let Some(again) = abs.iter().find(|a| included.contains(a)) {
                 return Err(Diagnostic::error(
                     "include-cycle",
-                    format!("cycle d'include détecté :\n{}\n include {}", included[0].display(), included[1..].iter().chain(std::iter::once(&abs[0])).map(|f| f.display().to_string()).collect::<Vec<_>>().join("\n include ")),
+                    format!("cycle d'include détecté :\n{}\n include {}", included[0].display(), included[1..].iter().chain(std::iter::once(again)).map(|f| f.display().to_string()).collect::<Vec<_>>().join("\n include ")),
                 )
                 .at(&p, span));
             }
@@ -180,8 +192,10 @@ impl<'a> Loader<'a> {
         }
         let names: Vec<String> = services.as_map().unwrap().keys().cloned().collect();
         let mut services: IndexMap<String, Node> = services.as_map().unwrap().clone();
+        // Chaque service résolu remplace sa définition : un service qui
+        // l'étend ensuite repart de la base déjà dépliée.
         for name in names {
-            let merged = self.apply_service_extends(&name, &mut services, file, config, tracker, resets)?;
+            let merged = self.apply_service_extends(&name, &services, file, config, tracker, resets)?;
             if let Some(m) = merged {
                 services.insert(name, m);
             }
@@ -191,7 +205,7 @@ impl<'a> Loader<'a> {
         Ok(())
     }
 
-    fn apply_service_extends(&mut self, name: &str, services: &mut IndexMap<String, Node>, file: &FsPath, config: &Config, tracker: &mut Vec<(PathBuf, String)>, resets: &ResetPaths) -> LoadResult<Option<Node>> {
+    fn apply_service_extends(&mut self, name: &str, services: &IndexMap<String, Node>, file: &FsPath, config: &Config, tracker: &mut Vec<(PathBuf, String)>, resets: &ResetPaths) -> LoadResult<Option<Node>> {
         let Some(service) = services.get(name).cloned() else {
             return Ok(None);
         };
@@ -216,17 +230,18 @@ impl<'a> Loader<'a> {
             _ => return Err(Diagnostic::error("extends-invalid", "`extends` est un nom de service ou un mapping").at(&p.child("extends"), extends.span)),
         };
 
-        let (base_file, mut base_services): (PathBuf, IndexMap<String, Node>) = match ext_file {
+        let from_file: Rc<IndexMap<String, Node>>;
+        let (base_file, base_services): (PathBuf, &IndexMap<String, Node>) = match ext_file {
             Some(f) => {
                 let abs = abs_join(&config.working_dir, &f);
-                let bases = self.extends_base(&abs, config, name, &reference, file, extends.span, &p)?;
-                (abs, bases)
+                from_file = self.extends_base(&abs, config, name, &reference, file, extends.span, &p)?;
+                (abs, &from_file)
             }
             None => {
                 if !services.contains_key(&reference) {
                     return Err(Diagnostic::error("extends-unknown-service", format!("impossible d'étendre le service `{name}` dans {} : service `{reference}` introuvable", file.display())).at(&p.child("extends"), extends.span));
                 }
-                (file.to_path_buf(), services.clone())
+                (file.to_path_buf(), services)
             }
         };
 
@@ -236,7 +251,7 @@ impl<'a> Loader<'a> {
             return Err(Diagnostic::error("extends-cycle", format!("cycle d'extends détecté : {} -> {}: {name}", chain.join(" -> "), base_file.display())).at(&p.child("extends"), extends.span));
         }
         tracker.push(key);
-        let base = self.apply_service_extends(&reference, &mut base_services, &base_file, config, tracker, resets)?;
+        let base = self.apply_service_extends(&reference, base_services, &base_file, config, tracker, resets)?;
         tracker.pop();
 
         let Some(base) = base else {
@@ -255,7 +270,7 @@ impl<'a> Loader<'a> {
     /// (interpolés, chemins résolus, ni canonicalisés ni normalisés) du
     /// fichier de base.
     #[allow(clippy::too_many_arguments)]
-    fn extends_base(&mut self, abs: &FsPath, config: &Config, name: &str, reference: &str, from: &FsPath, span: super::node::Span, p: &Path) -> LoadResult<IndexMap<String, Node>> {
+    fn extends_base(&mut self, abs: &FsPath, config: &Config, name: &str, reference: &str, from: &FsPath, span: super::node::Span, p: &Path) -> LoadResult<Rc<IndexMap<String, Node>>> {
         if !self.extends_cache.contains_key(abs) {
             // Comme `loadYamlFile` avec include, extends, validation et
             // défauts sautés : canonicalisation, OmitEmpty, unicité, puis
@@ -271,9 +286,9 @@ impl<'a> Loader<'a> {
             let Some(services) = node.as_map().and_then(|m| m.get("services")).and_then(Node::as_map).cloned() else {
                 return Err(Diagnostic::error("extends-no-services", format!("impossible d'étendre le service `{name}` dans {} : pas de section services", abs.display())).at(p, span));
             };
-            self.extends_cache.insert(abs.to_path_buf(), services);
+            self.extends_cache.insert(abs.to_path_buf(), Rc::new(services));
         }
-        let services = self.extends_cache[abs].clone();
+        let services = Rc::clone(&self.extends_cache[abs]);
         if !services.contains_key(reference) {
             return Err(Diagnostic::error(
                 "extends-unknown-service",
@@ -413,7 +428,9 @@ fn apply_resets(node: Node, p: &Path, resets: &[Path]) -> Node {
             let mut out = IndexMap::with_capacity(m.len());
             for (k, v) in m {
                 let next = p.child(&k);
-                if resets.iter().any(|r| next.matches(&r.to_string())) {
+                // Comparaison segment à segment : les chemins enregistrés sont
+                // concrets, et une clé peut contenir un point (`api.v2`).
+                if resets.contains(&next) {
                     continue;
                 }
                 out.insert(k, apply_resets(v, &next, resets));
@@ -423,4 +440,93 @@ fn apply_resets(node: Node, p: &Path, resets: &[Path]) -> Node {
         Value::Seq(s) => Node { span: node.span, tag: node.tag, value: Value::Seq(s.into_iter().enumerate().map(|(i, v)| apply_resets(v, &p.index(i), resets)).collect()) },
         _ => node,
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Dir(PathBuf);
+
+    impl Dir {
+        fn new(files: &[(&str, &str)]) -> Dir {
+            static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            let path = std::env::temp_dir().join(format!("cc-compose-loader-{}-{}", std::process::id(), N.fetch_add(1, std::sync::atomic::Ordering::SeqCst)));
+            for (name, content) in files {
+                let f = path.join(name);
+                std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+                std::fs::write(f, content).unwrap();
+            }
+            Dir(std::fs::canonicalize(&path).unwrap())
+        }
+
+        fn load(&self, files: &[&str]) -> LoadResult<Node> {
+            let mut table = Files::default();
+            let mut loader = Loader::new(&mut table, self.0.clone());
+            let config = Config { working_dir: self.0.clone(), files: files.iter().map(|f| self.0.join(f)).collect(), env: Vars::new(), confine: None };
+            loader.load_model(&config, &[])
+        }
+    }
+
+    impl Drop for Dir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn service<'a>(tree: &'a Node, name: &str) -> &'a IndexMap<String, Node> {
+        tree.as_map().unwrap()["services"].as_map().unwrap()[name].as_map().unwrap()
+    }
+
+    #[test]
+    fn include_cycle_through_a_later_path_is_detected() {
+        let dir = Dir::new(&[
+            ("compose.yml", "include:\n  - path: [a.yml, compose.yml]\nservices:\n  web: {image: nginx}\n"),
+            ("a.yml", "services:\n  a: {image: alpine}\n"),
+        ]);
+        let e = dir.load(&["compose.yml"]).unwrap_err();
+        assert_eq!(e.code, "include-cycle", "{}", e.message);
+    }
+
+    #[test]
+    fn override_applies_to_a_dotted_service_name() {
+        let dir = Dir::new(&[
+            ("compose.yml", "services:\n  api.v2:\n    image: app\n    environment: {A: '1', B: '2'}\n"),
+            ("compose.override.yml", "services:\n  api.v2:\n    environment: !override {A: '3'}\n"),
+        ]);
+        let tree = dir.load(&["compose.yml", "compose.override.yml"]).unwrap();
+        let env = service(&tree, "api.v2")["environment"].as_map().unwrap();
+        assert_eq!(env.keys().collect::<Vec<_>>(), ["A"]);
+        assert_eq!(env["A"].as_str(), Some("3"));
+    }
+
+    #[test]
+    fn extends_cache_is_scoped_to_each_included_project() {
+        let dir = Dir::new(&[
+            ("compose.yml", "include:\n  - path: a/compose.yml\n    env_file: a.env\n  - path: b/compose.yml\n    env_file: b.env\n"),
+            ("a.env", "TAG=1\n"),
+            ("b.env", "TAG=2\n"),
+            ("common.yml", "services:\n  base:\n    image: app:${TAG}\n"),
+            ("a/compose.yml", "services:\n  a:\n    extends: {file: ../common.yml, service: base}\n"),
+            ("b/compose.yml", "services:\n  b:\n    extends: {file: ../common.yml, service: base}\n"),
+        ]);
+        let tree = dir.load(&["compose.yml"]).unwrap();
+        assert_eq!(service(&tree, "a")["image"].as_str(), Some("app:1"));
+        assert_eq!(service(&tree, "b")["image"].as_str(), Some("app:2"));
+    }
+
+    #[test]
+    fn long_extends_chain_resolves() {
+        // Chaque service repart de la base déjà dépliée : linéaire.
+        let mut src = String::from("services:\n  s0:\n    image: app\n");
+        for i in 1..2000 {
+            src.push_str(&format!("  s{i}:\n    extends: s{}\n    hostname: h{i}\n", i - 1));
+        }
+        let dir = Dir::new(&[("compose.yml", &src)]);
+        let tree = dir.load(&["compose.yml"]).unwrap();
+        let last = service(&tree, "s1999");
+        assert_eq!(last["image"].as_str(), Some("app"));
+        assert_eq!(last["hostname"].as_str(), Some("h1999"));
+    }
+
 }
