@@ -26,6 +26,8 @@ fn template(t: &Template, plan: &Plan, app: &App, project_rel: &str) -> String {
     let mut out = String::new();
     for seg in &t.0 {
         match seg {
+            // Valeur expansée par le shim : `$` doublés (`$$` → `$`).
+            Segment::Literal(s) if t.expanded_by_shim() => out.push_str(&sq(&cc_compose_model::shim::escape_expansion(s))),
             Segment::Literal(s) => out.push_str(&sq(s)),
             Segment::Ref(Reference::MemberFqdn { member }) => match member_parts(plan, &member.0) {
                 Some((MemberKind::App, service, net)) => out.push_str(&format!("\"${{APP_{}}}.m.${{NG_{}}}.cc-ng.cloud\"", ident(&service), ident(&net))),

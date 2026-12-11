@@ -738,9 +738,9 @@ fn plan_service(
         }
     }
     // Variables à expanser par le shim au démarrage (références d'addon).
-    let expand: Vec<String> = env.iter().filter(|e| e.value.0.iter().any(|seg| matches!(seg, Segment::Ref(Reference::AddonEnv { .. })))).map(|e| e.key.clone()).collect();
+    let expand: Vec<String> = env.iter().filter(|e| e.value.expanded_by_shim()).map(|e| e.key.clone()).collect();
     if !expand.is_empty() {
-        env.push(EnvVar { key: "CLEVER_COMPOSE_EXPAND".into(), value: Template::literal(expand.join(",")) });
+        env.push(EnvVar { key: cc_compose_model::shim::EXPAND_VAR.into(), value: Template::literal(expand.join(",")) });
     }
     // Avertissement connexions (§6.4) : instances × pool contre la limite du plan.
     for (addon_name, plan) in addon_plans {

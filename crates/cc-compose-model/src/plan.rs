@@ -238,6 +238,13 @@ impl Template {
         }
         Some(out)
     }
+
+    /// Vrai si la valeur passe par l'expansion du shim au démarrage
+    /// (`shim::EXPAND_VAR`) : elle porte une référence d'addon. Ses parties
+    /// littérales doivent alors être échappées (`shim::escape_expansion`).
+    pub fn expanded_by_shim(&self) -> bool {
+        self.0.iter().any(|seg| matches!(seg, Segment::Ref(Reference::AddonEnv { .. })))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

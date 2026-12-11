@@ -267,13 +267,18 @@ pub fn emit(plan: &Plan, opts: &Options<'_>, diags: &mut Diagnostics) -> J {
     })
 }
 
-/// Un template du plan en chaîne Terraform : littéraux échappés (`$` et
-/// `%` doublés), références interpolées.
+/// Un template du plan en chaîne Terraform : littéraux échappés (`${` et
+/// `%{` seulement, HCL laisse tel quel un `$$` ou `%%` isolé), références
+/// interpolées.
 fn template(t: &Template, plan: &Plan, app: &App, opts: &Options<'_>, variables: &mut Map<String, J>) -> String {
     let mut out = String::new();
     for seg in &t.0 {
         match seg {
-            Segment::Literal(s) => out.push_str(&s.replace('$', "$$").replace('%', "%%")),
+            Segment::Literal(s) => {
+                // Valeur expansée par le shim : `$` doublés (`$$` → `$`) avant l'échappement Terraform.
+                let s = if t.expanded_by_shim() { cc_compose_model::shim::escape_expansion(s) } else { s.clone() };
+                out.push_str(&s.replace("${", "$${").replace("%{", "%%{"));
+            }
             Segment::Ref(Reference::MemberFqdn { member }) => match member_parts(plan, &member.0) {
                 Some((MemberKind::App, service, net)) => out.push_str(&format!("${{clevercloud_docker.{}.id}}.m.${{clevercloud_networkgroup.{}.id}}.cc-ng.cloud", ident(&service), ident(&net))),
                 // `.id` d'une ressource addon est son id réel (`postgresql_xxx`),

@@ -10,6 +10,16 @@ use serde::{Deserialize, Serialize};
 /// Emplacement de la configuration dans l'image dérivée.
 pub const CONFIG_PATH: &str = "/etc/cc-shim.json";
 
+/// Variable listant (séparées par des virgules) les variables dont le shim
+/// expanse les `${NOM}` au démarrage (CLAUDE.md §6.2).
+pub const EXPAND_VAR: &str = "CLEVER_COMPOSE_EXPAND";
+
+/// Échappe un texte destiné à une variable de [`EXPAND_VAR`] : chaque `$`
+/// est doublé, le shim rendant `$$` en `$` littéral sans rien expanser.
+pub fn escape_expansion(text: &str) -> String {
+    text.replace('$', "$$")
+}
+
 /// Emplacement du fichier d'identifiants écrit au build de l'image.
 ///
 /// Format : `uid:gid:gid1,gid2,...` sur une ligne. En musl statique,
