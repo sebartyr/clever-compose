@@ -20,9 +20,12 @@ pub struct LocalProject {
 /// Un projet n'est visible que de son propriétaire. `owner: None` désigne
 /// le poste (client sans jetons servi par les identifiants du serveur,
 /// `State::owner_of`) : ses projets, répertoires du serveur non confinés,
-/// ne sont jamais servis à un client à jetons, et inversement.
-fn visible(p: &LocalProject, owner: Option<&str>) -> bool {
-    p.owner.as_deref() == owner
+/// ne sont servis à un client à jetons que si sa requête vient du poste
+/// (`host`, `Client::from_host` : pair loopback sans en-tête de proxy ;
+/// l'utilisateur du poste connecté par OAuth garde son répertoire de
+/// lancement). Jamais à un client distant.
+fn visible(p: &LocalProject, owner: Option<&str>, host: bool) -> bool {
+    p.owner.as_deref() == owner || (host && p.owner.is_none())
 }
 
 /// Projets déposés (archives, assets rapatriés) gardés au plus par
@@ -77,7 +80,7 @@ impl Locals {
             self.check_quota(owner)?;
         }
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(p) = inner.values().find(|p| p.dir == dir && visible(p, owner)) {
+        if let Some(p) = inner.values().find(|p| p.dir == dir && visible(p, owner, false)) {
             return Ok(p.id.clone());
         }
         let id = self.new_id(&dir);
@@ -118,19 +121,22 @@ impl Locals {
                 _ => break,
             }
         }
-        self.add_dir(dir, true, owner)
+        // Refus tardif (quota atteint entre-temps) : rien ne reste sur disque.
+        self.add_dir(dir, true, owner).inspect_err(|_| {
+            let _ = std::fs::remove_dir_all(&root);
+        })
     }
 
     /// Le répertoire d'un projet, s'il est visible de `owner`, et s'il
     /// est **déposé** (archive, assets rapatriés, ou envoyé par un client
     /// à jetons) : ses fichiers sont alors confinés à son répertoire.
-    pub fn get(&self, id: &str, owner: Option<&str>) -> Option<(PathBuf, bool)> {
-        self.inner.lock().unwrap_or_else(|e| e.into_inner()).get(id).filter(|p| visible(p, owner)).map(|p| (p.dir.clone(), p.temporary || p.owner.is_some()))
+    pub fn get(&self, id: &str, owner: Option<&str>, host: bool) -> Option<(PathBuf, bool)> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).get(id).filter(|p| visible(p, owner, host)).map(|p| (p.dir.clone(), p.temporary || p.owner.is_some()))
     }
 
-    pub fn remove(&self, id: &str, owner: Option<&str>) -> bool {
+    pub fn remove(&self, id: &str, owner: Option<&str>, host: bool) -> bool {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if !inner.get(id).is_some_and(|p| visible(p, owner)) {
+        if !inner.get(id).is_some_and(|p| visible(p, owner, host)) {
             return false;
         }
         let Some(p) = inner.remove(id) else { return false };
@@ -147,8 +153,9 @@ impl Locals {
         true
     }
 
-    pub fn list(&self, owner: Option<&str>) -> Vec<(String, PathBuf, bool)> {
-        self.inner.lock().unwrap_or_else(|e| e.into_inner()).values().filter(|p| visible(p, owner)).map(|p| (p.id.clone(), p.dir.clone(), p.temporary)).collect()
+    /// Projets visibles : id, répertoire, temporaire, confiné (comme `get`).
+    pub fn list(&self, owner: Option<&str>, host: bool) -> Vec<(String, PathBuf, bool, bool)> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).values().filter(|p| visible(p, owner, host)).map(|p| (p.id.clone(), p.dir.clone(), p.temporary, p.temporary || p.owner.is_some())).collect()
     }
 }
 
@@ -291,13 +298,13 @@ mod tests {
         let project = root.join("p");
         std::fs::create_dir_all(&project).unwrap();
         let id = locals.add_dir(project.clone(), true, None).unwrap();
-        assert!(locals.remove(&id, None));
+        assert!(locals.remove(&id, None, true));
         assert!(!root.exists());
 
         let foreign = std::env::temp_dir().join(format!("cc-compose-foreign-{}", std::process::id()));
         std::fs::create_dir_all(&foreign).unwrap();
         let id = locals.add_dir(foreign.clone(), true, None).unwrap();
-        assert!(locals.remove(&id, None));
+        assert!(locals.remove(&id, None, true));
         assert!(foreign.exists(), "un répertoire hors de nos racines n'est pas supprimé");
         let _ = std::fs::remove_dir_all(&foreign);
     }
@@ -313,16 +320,19 @@ mod tests {
         std::fs::create_dir_all(&root).unwrap();
         std::fs::write(root.join("compose.yaml"), "services: {}\n").unwrap();
         let host = locals.add_dir(root.clone(), false, None).unwrap();
-        assert!(locals.get(&host, None).is_some());
-        assert!(locals.get(&host, Some("user_a")).is_none());
-        assert!(locals.list(Some("user_a")).is_empty());
-        assert!(!locals.remove(&host, Some("user_a")));
+        assert!(locals.get(&host, None, true).is_some());
+        assert!(locals.get(&host, Some("user_a"), false).is_none());
+        assert!(locals.list(Some("user_a"), false).is_empty());
+        assert!(!locals.remove(&host, Some("user_a"), false));
+        // L'utilisateur du poste connecté par jetons garde le projet du poste.
+        assert_eq!(locals.get(&host, Some("user_a"), true).map(|(_, confine)| confine), Some(false));
+        assert_eq!(locals.list(Some("user_a"), true).len(), 1);
         let a = root.join("a");
         std::fs::create_dir_all(&a).unwrap();
         let mine = locals.add_dir(a, true, Some("user_a")).unwrap();
-        assert_eq!(locals.get(&mine, Some("user_a")).map(|(_, confine)| confine), Some(true));
-        assert!(locals.get(&mine, None).is_none());
-        assert!(locals.get(&mine, Some("user_b")).is_none());
+        assert_eq!(locals.get(&mine, Some("user_a"), false).map(|(_, confine)| confine), Some(true));
+        assert!(locals.get(&mine, None, true).is_none());
+        assert!(locals.get(&mine, Some("user_b"), true).is_none());
         let _ = std::fs::remove_dir_all(&root);
     }
 

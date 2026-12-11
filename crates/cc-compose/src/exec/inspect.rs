@@ -239,15 +239,19 @@ pub async fn logs<P: Platform>(project: &str, platform: &P, opts: &LogsOptions, 
     // Une ligne est datée (RFC 3339, comparable en texte) ; en `-f` on
     // affiche à l'arrivée, sinon on trie l'ensemble par date.
     let (tx, mut rx) = tokio::sync::mpsc::channel::<(String, String)>(256);
-    let mut handles = Vec::new();
+    // `JoinSet` : abandonner `logs` (client parti, `--follow` sans fin)
+    // arrête aussi les lectures de flux, qui sinon tourneraient pour rien.
+    let mut handles = tokio::task::JoinSet::new();
     for (service, id, is_app) in targets {
         let mut stream = platform.logs(if is_app { LogTarget::App(&id) } else { LogTarget::Resource(&id) }, &query).await?;
         let tx = tx.clone();
-        handles.push(tokio::spawn(async move {
+        handles.spawn(async move {
             loop {
                 match stream.next().await {
                     Ok(Some(LogEvent::Line(l))) => {
-                        let _ = tx.send((l.date.clone(), format!("{:<w$} | {} {}", service, l.date, l.message, w = width))).await;
+                        if tx.send((l.date.clone(), format!("{:<w$} | {} {}", service, l.date, l.message, w = width))).await.is_err() {
+                            break;
+                        }
                     }
                     Ok(Some(LogEvent::End(_))) | Ok(None) => break,
                     Err(e) => {
@@ -256,7 +260,7 @@ pub async fn logs<P: Platform>(project: &str, platform: &P, opts: &LogsOptions, 
                     }
                 }
             }
-        }));
+        });
     }
     drop(tx);
     let mut buffered: Vec<(String, String)> = Vec::new();
@@ -271,9 +275,7 @@ pub async fn logs<P: Platform>(project: &str, platform: &P, opts: &LogsOptions, 
     for (_, line) in &buffered {
         log(line);
     }
-    for h in handles {
-        let _ = h.await;
-    }
+    while handles.join_next().await.is_some() {}
     Ok(())
 }
 

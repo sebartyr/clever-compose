@@ -535,6 +535,8 @@ async fn assets_get(AxState(s): AxState<Shared>, UrlPath(project): UrlPath<Strin
 async fn assets_open(AxState(s): AxState<Shared>, UrlPath(project): UrlPath<String>, c: Client) -> Result<Json<J>, ApiError> {
     let project = project_param(&project)?;
     let o = owner(&s, &c).await?;
+    // Quota vérifié avant de télécharger quoi que ce soit.
+    s.locals.check_quota(o.as_deref()).map_err(|e| ApiError(StatusCode::TOO_MANY_REQUESTS, e))?;
     let api = api_of(&s, &c).await?;
     let Some((cellar, manifest)) = crate::exec::assets::open(api.owner(), &project).await.map_err(internal)? else { return Err(ApiError(StatusCode::NOT_FOUND, "pas d'assets pour ce projet".into())) };
     let (_plan, files) = crate::exec::assets::fetch(&cellar, api.owner(), &manifest).await.map_err(internal)?;
@@ -544,7 +546,7 @@ async fn assets_open(AxState(s): AxState<Shared>, UrlPath(project): UrlPath<Stri
     let root = super::local::fresh_temp_dir(&format!("assets-{project}")).map_err(internal)?;
     let dir = root.join(&project);
     let d2 = dir.clone();
-    tokio::task::spawn_blocking(move || -> Result<(), String> {
+    let written = tokio::task::spawn_blocking(move || -> Result<(), String> {
         for (path, bytes) in files {
             let Ok(target) = safe_file(&d2, &path) else { continue };
             if let Some(parent) = target.parent() {
@@ -555,9 +557,17 @@ async fn assets_open(AxState(s): AxState<Shared>, UrlPath(project): UrlPath<Stri
         Ok(())
     })
     .await
-    .map_err(|e| internal(e.to_string()))?
-    .map_err(internal)?;
-    let id = s.locals.add_dir(dir, true, o.as_deref()).map_err(internal)?;
+    .map_err(|e| e.to_string())
+    .and_then(|r| r);
+    // Échec d'écriture ou quota atteint entre-temps : la racine ne reste
+    // pas sur le disque.
+    let id = match written.and_then(|()| s.locals.add_dir(dir, true, o.as_deref())) {
+        Ok(id) => id,
+        Err(e) => {
+            let _ = tokio::fs::remove_dir_all(&root).await;
+            return Err(internal(e));
+        }
+    };
     Ok(Json(json!({ "id": id })))
 }
 
@@ -631,10 +641,9 @@ where
 
 async fn local_list(AxState(s): AxState<Shared>, c: Client) -> Result<Json<J>, ApiError> {
     let o = owner(&s, &c).await?;
-    let entries = s.locals.list(o.as_deref());
-    let deposited = o.is_some();
+    let entries = s.locals.list(o.as_deref(), c.from_host);
     // Le nom d'un projet demande de charger son compose : hors du runtime.
-    let list: Vec<J> = tokio::task::spawn_blocking(move || entries.into_iter().map(|(id, dir, temporary)| json!({ "id": id, "dir": dir, "temporary": temporary, "name": project_name(&dir, temporary || deposited) })).collect()).await.map_err(|e| internal(e.to_string()))?;
+    let list: Vec<J> = tokio::task::spawn_blocking(move || entries.into_iter().map(|(id, dir, temporary, confine)| json!({ "id": id, "dir": dir, "temporary": temporary, "name": project_name(&dir, confine) })).collect()).await.map_err(|e| internal(e.to_string()))?;
     Ok(Json(json!({ "projects": list })))
 }
 
@@ -671,7 +680,7 @@ async fn local_upload(AxState(s): AxState<Shared>, c: Client, mut multipart: Mul
 
 async fn local_remove(AxState(s): AxState<Shared>, UrlPath(id): UrlPath<String>, c: Client) -> Result<Json<J>, ApiError> {
     let o = owner(&s, &c).await?;
-    if s.locals.remove(&id, o.as_deref()) { super::slog(&format!("projet retiré : {id}")); Ok(Json(json!({ "ok": true }))) } else { Err(ApiError(StatusCode::NOT_FOUND, "projet inconnu".into())) }
+    if s.locals.remove(&id, o.as_deref(), c.from_host) { super::slog(&format!("projet retiré : {id}")); Ok(Json(json!({ "ok": true }))) } else { Err(ApiError(StatusCode::NOT_FOUND, "projet inconnu".into())) }
 }
 
 /// Le propriétaire des projets pour cette requête (voir `State::owner_of`).
@@ -696,7 +705,7 @@ const LOCAL_EXECUTION_REFUSED: &str = "exécution locale réservée au poste : s
 /// déposé (fichiers confinés au répertoire, `Options::confine`).
 async fn project_dir(s: &State, id: &str, c: &Client) -> Result<(PathBuf, bool), ApiError> {
     let o = owner(s, c).await?;
-    s.locals.get(id, o.as_deref()).ok_or_else(|| ApiError(StatusCode::NOT_FOUND, format!("projet local `{id}` inconnu")))
+    s.locals.get(id, o.as_deref(), c.from_host).ok_or_else(|| ApiError(StatusCode::NOT_FOUND, format!("projet local `{id}` inconnu")))
 }
 
 fn project_name(dir: &Path, confine: bool) -> String {
