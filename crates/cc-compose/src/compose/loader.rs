@@ -41,6 +41,18 @@ pub struct Loader<'a> {
 
 type LoadResult<T> = Result<T, Diagnostic>;
 
+/// Profondeur maximale d'imbrication des `include`. Le chargement est
+/// récursif : une chaîne de fichiers distincts assez longue épuiserait la
+/// pile du thread (2 Mio sous `serve`) et tuerait le processus. Bien
+/// au-delà de tout projet réel.
+const MAX_INCLUDE_DEPTH: usize = 32;
+
+/// Longueur maximale d'une chaîne `extends`, pour la même raison : la
+/// résolution d'une base est récursive, et une chaîne déclarée à rebours
+/// (chaque service étendant le suivant) ne profite pas des bases déjà
+/// résolues.
+const MAX_EXTENDS_DEPTH: usize = 64;
+
 impl<'a> Loader<'a> {
     pub fn new(files: &'a mut Files, root: PathBuf) -> Self {
         Loader { files, root, extends_cache: HashMap::new(), warnings: Vec::new() }
@@ -145,6 +157,9 @@ impl<'a> Loader<'a> {
                 Some(d) => abs_join(&config.working_dir, d),
                 None => abs[0].parent().map(FsPath::to_path_buf).unwrap_or_else(|| config.working_dir.clone()),
             };
+            if included.len() >= MAX_INCLUDE_DEPTH {
+                return Err(Diagnostic::error("include-too-deep", format!("`include` imbriqués sur plus de {MAX_INCLUDE_DEPTH} niveaux (depuis {})", included[0].display())).at(&p, span));
+            }
             // Chaque fichier de la liste est chargé avec la même chaîne : un
             // seul qui y figure déjà suffit à boucler.
             if let Some(again) = abs.iter().find(|a| included.contains(a)) {
@@ -249,6 +264,9 @@ impl<'a> Loader<'a> {
         if tracker.contains(&key) {
             let chain: Vec<String> = tracker.iter().map(|(f, s)| format!("{}: {s}", f.display())).collect();
             return Err(Diagnostic::error("extends-cycle", format!("cycle d'extends détecté : {} -> {}: {name}", chain.join(" -> "), base_file.display())).at(&p.child("extends"), extends.span));
+        }
+        if tracker.len() >= MAX_EXTENDS_DEPTH {
+            return Err(Diagnostic::error("extends-too-deep", format!("chaîne `extends` de plus de {MAX_EXTENDS_DEPTH} niveaux depuis le service `{}`", tracker[0].1)).at(&p.child("extends"), extends.span));
         }
         tracker.push(key);
         let base = self.apply_service_extends(&reference, base_services, &base_file, config, tracker, resets)?;
@@ -527,6 +545,42 @@ mod tests {
         let last = service(&tree, "s1999");
         assert_eq!(last["image"].as_str(), Some("app"));
         assert_eq!(last["hostname"].as_str(), Some("h1999"));
+    }
+
+    #[test]
+    fn reversed_extends_chain_is_bounded() {
+        // Chaque service étend le suivant : la résolution est récursive sur
+        // toute la chaîne ; bornée, elle échoue proprement au lieu de
+        // déborder la pile.
+        let chain = |n: usize| {
+            let mut src = String::from("services:\n");
+            for i in 0..n - 1 {
+                src.push_str(&format!("  s{i}:\n    extends: s{}\n", i + 1));
+            }
+            src.push_str(&format!("  s{}:\n    image: app\n", n - 1));
+            Dir::new(&[("compose.yml", &src)])
+        };
+        let e = chain(2000).load(&["compose.yml"]).unwrap_err();
+        assert_eq!(e.code, "extends-too-deep", "{}", e.message);
+        let tree = chain(MAX_EXTENDS_DEPTH).load(&["compose.yml"]).unwrap();
+        assert_eq!(service(&tree, "s0")["image"].as_str(), Some("app"));
+    }
+
+    #[test]
+    fn include_nesting_is_bounded() {
+        let chain = |n: usize| {
+            let files: Vec<(String, String)> = (0..n)
+                .map(|i| {
+                    let inc = if i + 1 < n { format!("include: [f{}.yml]\n", i + 1) } else { String::new() };
+                    (format!("f{i}.yml"), format!("{inc}services:\n  s{i}: {{image: a}}\n"))
+                })
+                .collect();
+            Dir::new(&files.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect::<Vec<_>>())
+        };
+        let e = chain(500).load(&["f0.yml"]).unwrap_err();
+        assert_eq!(e.code, "include-too-deep", "{}", e.message);
+        let tree = chain(MAX_INCLUDE_DEPTH).load(&["f0.yml"]).unwrap();
+        assert!(tree.as_map().unwrap()["services"].as_map().unwrap().contains_key(&format!("s{}", MAX_INCLUDE_DEPTH - 1)));
     }
 
 }
