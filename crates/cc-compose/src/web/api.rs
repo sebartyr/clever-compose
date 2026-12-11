@@ -237,8 +237,34 @@ pub struct Client {
     /// (voir [`from_host`]). Seule une telle requête reçoit les
     /// identifiants du serveur ou l'exécution locale.
     pub from_host: bool,
-    /// Adresse du pair (`ConnectInfo`), pour la limitation de débit.
+    /// Adresse du client pour la limitation de débit ([`client_ip`]) :
+    /// celle du pair, ou celle que le proxy devant nous a vue.
     pub peer: Option<std::net::IpAddr>,
+}
+
+/// Adresse non publique (bouclage, privée, lien local, ULA) : un pair de
+/// ce genre qui pose `X-Forwarded-For` est un reverse proxy devant nous
+/// (celui de Clever Cloud, ou un proxy local).
+fn is_internal(ip: std::net::IpAddr) -> bool {
+    match ip.to_canonical() {
+        std::net::IpAddr::V4(v4) => v4.is_loopback() || v4.is_private() || v4.is_link_local(),
+        std::net::IpAddr::V6(v6) => v6.is_loopback() || (v6.segments()[0] & 0xfe00) == 0xfc00 || (v6.segments()[0] & 0xffc0) == 0xfe80,
+    }
+}
+
+/// L'adresse du client pour la limitation de débit. Derrière un proxy,
+/// tous les clients partagent l'adresse du pair : un seul budget pour
+/// tous, qu'un inconnu épuise. Quand le pair est interne, on prend la
+/// **dernière** entrée de `X-Forwarded-For`, celle que ce proxy a ajoutée
+/// (le client ne choisit que les entrées précédentes). Un pair public
+/// n'est jamais cru sur parole.
+pub fn client_ip(headers: &axum::http::HeaderMap, peer: Option<std::net::SocketAddr>) -> Option<std::net::IpAddr> {
+    let ip = peer?.ip();
+    if !is_internal(ip) {
+        return Some(ip);
+    }
+    let forwarded = headers.get_all("x-forwarded-for").iter().next_back().and_then(|v| v.to_str().ok()).and_then(|v| v.rsplit(',').next()).and_then(|v| v.trim().parse::<std::net::IpAddr>().ok());
+    Some(forwarded.unwrap_or(ip))
 }
 
 /// En-têtes qu'un proxy pose : leur présence dit que la connexion
@@ -261,7 +287,7 @@ impl<S: Send + Sync> axum::extract::FromRequestParts<S> for Client {
             _ => None,
         };
         let peer = parts.extensions.get::<axum::extract::ConnectInfo<std::net::SocketAddr>>().map(|c| c.0);
-        Ok(Client { tokens, org: h("x-cc-org"), from_host: from_host(&parts.headers, peer), peer: peer.map(|p| p.ip()) })
+        Ok(Client { tokens, org: h("x-cc-org"), from_host: from_host(&parts.headers, peer), peer: client_ip(&parts.headers, peer) })
     }
 }
 
@@ -297,8 +323,8 @@ async fn login_start(AxState(s): AxState<Shared>, headers: axum::http::HeaderMap
     let public_base = s.public_base_for(&headers);
     let return_to = match q.return_to.as_deref().map(str::trim).filter(|r| !r.is_empty()) {
         None => "/".to_string(),
-        Some(r) if r.starts_with('/') && !r.starts_with("//") => r.to_string(),
-        Some(r) if s.origins.iter().chain(std::iter::once(&public_base)).any(|o| r == o || r.starts_with(&format!("{o}/"))) => r.to_string(),
+        Some(r) if is_local_return(r) => r.to_string(),
+        Some(r) if !r.contains(|c: char| c.is_control() || c == '\\') && s.origins.iter().chain(std::iter::once(&public_base)).any(|o| r == o || r.starts_with(&format!("{o}/"))) => r.to_string(),
         Some(r) => return Err(bad(format!("`return={r}` : ni un chemin de ce serveur, ni {public_base} (--public-url), ni une origine passée en --cors"))),
     };
     let callback = format!("{public_base}/api/session/oauth/callback");
@@ -331,6 +357,16 @@ async fn login_start(AxState(s): AxState<Shared>, headers: axum::http::HeaderMap
     Ok(Json(json!({ "mode": "redirect", "url": url })))
 }
 
+/// Un retour relatif sûr : un chemin de ce serveur qui commence par un
+/// seul `/`. Les navigateurs (URL WHATWG) lisent `\` comme `/` et
+/// retirent tabulations et sauts de ligne : `/\hôte` ou `/<TAB>/hôte`
+/// deviendraient `//hôte`, une redirection vers un autre site qui
+/// emporterait les jetons du fragment. Refusés : `//`, `\`, tout
+/// caractère de contrôle.
+fn is_local_return(r: &str) -> bool {
+    r.starts_with('/') && !r.contains("//") && !r.contains(|c: char| c == '\\' || c.is_control())
+}
+
 #[derive(Deserialize)]
 struct OauthCallback {
     oauth_token: String,
@@ -354,7 +390,11 @@ async fn oauth_callback(AxState(s): AxState<Shared>, Query(q): Query<OauthCallba
 
 async fn orgs(AxState(s): AxState<Shared>, c: Client) -> Result<Json<J>, ApiError> {
     let (api, _) = s.api_for(&c).await.map_err(|e| ApiError(StatusCode::UNAUTHORIZED, e))?;
-    let orgs = api.organisations().await.map_err(|e| ApiError(StatusCode::UNAUTHORIZED, e))?;
+    // Client à jetons : la liste lue à la validation (cache de 5 min).
+    let orgs = match s.cached_orgs(&c) {
+        Some(orgs) => orgs,
+        None => api.organisations().await.map_err(|e| ApiError(StatusCode::UNAUTHORIZED, e))?,
+    };
     Ok(Json(json!({ "orgs": orgs })))
 }
 
@@ -443,13 +483,14 @@ struct LogsQuery {
 async fn logs(AxState(s): AxState<Shared>, UrlPath(project): UrlPath<String>, org: Client, Query(q): Query<LogsQuery>) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, ApiError> {
     let project = project_param(&project)?;
     let opts = crate::exec::inspect::LogsOptions { services: q.services.map(|v| v.split(',').filter(|x| !x.is_empty()).map(str::to_string).collect()).unwrap_or_default(), since: q.since, follow: q.follow.unwrap_or(false), limit: q.limit };
-    Ok(stream_task(s, format!("logs {project}"), move |state, mut log| async move { crate::exec::inspect::logs(&project, &api_of(&state, &org).await.map_err(|e| e.1)?, &opts, &mut log).await }))
+    // Lecture seule, et sans fin en mode suivi : arrêtée quand le client part.
+    Ok(stream_task_until_disconnect(s, format!("logs {project}"), move |state, mut log| async move { crate::exec::inspect::logs(&project, &api_of(&state, &org).await.map_err(|e| e.1)?, &opts, &mut log).await }))
 }
 
 /// `ps` tel que la CLI l'affiche (exécution distante).
 async fn ps(AxState(s): AxState<Shared>, UrlPath(project): UrlPath<String>, org: Client) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, ApiError> {
     let project = project_param(&project)?;
-    Ok(stream_task(s, format!("ps {project}"), move |state, mut log| async move { crate::exec::inspect::ps(&project, &api_of(&state, &org).await.map_err(|e| e.1)?, &mut log).await }))
+    Ok(stream_task_until_disconnect(s, format!("ps {project}"), move |state, mut log| async move { crate::exec::inspect::ps(&project, &api_of(&state, &org).await.map_err(|e| e.1)?, &mut log).await }))
 }
 
 #[derive(Deserialize, Default)]
@@ -520,8 +561,30 @@ async fn assets_open(AxState(s): AxState<Shared>, UrlPath(project): UrlPath<Stri
     Ok(Json(json!({ "id": id })))
 }
 
-/// Lance `f` dans une tâche et diffuse son journal en SSE.
+/// Lance `f` dans une tâche et diffuse son journal en SSE. La tâche va
+/// au bout même si le client se déconnecte : un `up` ou un `down`
+/// interrompu à mi-chemin n'a pas de sens (l'arrêt du serveur l'attend).
 fn stream_task<F, Fut>(state: Shared, label: String, f: F) -> Sse<impl Stream<Item = Result<Event, Infallible>>>
+where
+    F: FnOnce(Shared, Log) -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = Result<(), String>> + Send + 'static,
+{
+    spawn_stream(state, label, false, f)
+}
+
+/// Comme [`stream_task`], mais la tâche est abandonnée dès que le client
+/// ferme le flux : pour les lectures (`logs --follow` ne finit jamais de
+/// lui-même, et garderait sinon ses connexions et une place d'opération
+/// qui bloque l'arrêt du serveur).
+fn stream_task_until_disconnect<F, Fut>(state: Shared, label: String, f: F) -> Sse<impl Stream<Item = Result<Event, Infallible>>>
+where
+    F: FnOnce(Shared, Log) -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = Result<(), String>> + Send + 'static,
+{
+    spawn_stream(state, label, true, f)
+}
+
+fn spawn_stream<F, Fut>(state: Shared, label: String, cancel_on_disconnect: bool, f: F) -> Sse<impl Stream<Item = Result<Event, Infallible>>>
 where
     F: FnOnce(Shared, Log) -> Fut + Send + 'static,
     Fut: std::future::Future<Output = Result<(), String>> + Send + 'static,
@@ -541,6 +604,12 @@ where
     let op = state.begin_operation();
     tokio::spawn(async move {
         let result = match op {
+            Some(_guard) if cancel_on_disconnect => {
+                tokio::select! {
+                    r = f(state, log) => r,
+                    _ = tx.closed() => Err("client déconnecté : opération abandonnée".to_string()),
+                }
+            }
             Some(_guard) => f(state, log).await,
             None => Err("le serveur s'arrête : opération refusée".to_string()),
         };
@@ -830,7 +899,9 @@ async fn local_seed(AxState(s): AxState<Shared>, UrlPath(id): UrlPath<String>, o
 
 /// Reçoit un dump quelconque et le range dans le projet
 /// (`.clever-compose/seed/<nom>`), puisque `seed` attend un fichier du
-/// projet ; renvoie son chemin relatif.
+/// projet ; renvoie son chemin relatif. Un seul dump reçu par projet : le
+/// précédent est retiré (sinon des noms différents s'empilent sans limite
+/// sur le disque du serveur, jusqu'à 1 Gio chacun).
 async fn local_seed_upload(AxState(s): AxState<Shared>, UrlPath(id): UrlPath<String>, c: Client, mut multipart: Multipart) -> Result<Json<J>, ApiError> {
     let (dir, _) = project_dir(&s, &id, &c).await?;
     let Some(field) = multipart.next_field().await.map_err(|e| bad(e.to_string()))? else { return Err(bad("aucun fichier reçu")) };
@@ -838,7 +909,9 @@ async fn local_seed_upload(AxState(s): AxState<Shared>, UrlPath(id): UrlPath<Str
     let name = Path::new(&name).file_name().and_then(|n| n.to_str()).unwrap_or("dump").to_string();
     let rel = format!(".clever-compose/seed/{name}");
     let path = dir.join(&rel);
-    tokio::fs::create_dir_all(path.parent().unwrap()).await.map_err(|e| internal(e.to_string()))?;
+    let seed_dir = path.parent().unwrap().to_path_buf();
+    let _ = tokio::fs::remove_dir_all(&seed_dir).await;
+    tokio::fs::create_dir_all(&seed_dir).await.map_err(|e| internal(e.to_string()))?;
     // En flux vers le fichier : un dump peut peser des centaines de Mio.
     let mut out = tokio::fs::File::create(&path).await.map_err(|e| internal(format!("{rel} : {e}")))?;
     let mut size: u64 = 0;
@@ -879,8 +952,7 @@ fn main_compose(dir: &Path) -> Option<PathBuf> {
 /// toucher au reste du fichier ; la CLI et `up` la reprennent ensuite.
 async fn local_scaling(AxState(s): AxState<Shared>, UrlPath(id): UrlPath<String>, c: Client, Json(b): Json<ScalingBody>) -> Result<Json<J>, ApiError> {
     let (dir, _) = project_dir(&s, &id, &c).await?;
-    let path = main_compose(&dir).ok_or_else(|| bad("aucun fichier compose dans le projet"))?;
-    let text = std::fs::read_to_string(&path).map_err(|e| internal(e.to_string()))?;
+    let (path, text) = read_main_compose(&dir).await?;
     let d = crate::plan::flavors::docker();
     let build = b.build_flavor.clone().filter(|f| !f.is_empty());
     for f in [&b.min_flavor, &b.max_flavor, &build.clone().filter(|f| f != "disabled")].into_iter().flatten() {
@@ -905,8 +977,22 @@ async fn local_scaling(AxState(s): AxState<Shared>, UrlPath(id): UrlPath<String>
         Entry { key: "build_flavor", value: build },
     ];
     let out = crate::compose::edit::set_xclever(&text, &b.service, &entries).map_err(bad)?;
-    std::fs::write(&path, &out).map_err(|e| internal(e.to_string()))?;
+    tokio::fs::write(&path, &out).await.map_err(|e| internal(e.to_string()))?;
     Ok(Json(json!({ "ok": true, "path": path.strip_prefix(&dir).unwrap_or(&path).to_string_lossy() })))
+}
+
+/// Le compose principal et son contenu, lus hors du runtime (découverte
+/// par `stat`, lecture) : un système de fichiers lent ne bloque pas un
+/// thread de Tokio.
+async fn read_main_compose(dir: &Path) -> Result<(PathBuf, String), ApiError> {
+    let dir = dir.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        let path = main_compose(&dir).ok_or_else(|| bad("aucun fichier compose dans le projet"))?;
+        let text = std::fs::read_to_string(&path).map_err(|e| internal(e.to_string()))?;
+        Ok((path, text))
+    })
+    .await
+    .map_err(|e| internal(e.to_string()))?
 }
 
 /// Plan du projet et écarts avec la plateforme (`pull-config`).
@@ -948,11 +1034,10 @@ async fn local_drift_adopt(AxState(s): AxState<Shared>, UrlPath(id): UrlPath<Str
     if drifts.is_empty() {
         return Err(bad("aucun de ces écarts n'existe encore (déjà repris, ou plateforme modifiée entre-temps)"));
     }
-    let path = main_compose(&dir).ok_or_else(|| bad("aucun fichier compose dans le projet"))?;
-    let text = std::fs::read_to_string(&path).map_err(|e| internal(e.to_string()))?;
+    let (path, text) = read_main_compose(&dir).await?;
     let (out, skipped) = crate::exec::drift::adopt(&text, &plan, &drifts);
     if out != text {
-        std::fs::write(&path, &out).map_err(|e| internal(e.to_string()))?;
+        tokio::fs::write(&path, &out).await.map_err(|e| internal(e.to_string()))?;
     }
     drifts.retain(|d| !skipped.iter().any(|(s, _)| s == &d.service));
     let vars: Vec<&str> = drifts.iter().filter(|d| d.field == "environment").filter_map(|d| d.name.as_deref()).collect();
@@ -1000,8 +1085,7 @@ fn default_true() -> bool {
 /// service substitué, comme [`local_scaling`].
 async fn local_addon(AxState(s): AxState<Shared>, UrlPath(id): UrlPath<String>, c: Client, Json(b): Json<AddonBody>) -> Result<Json<J>, ApiError> {
     let (dir, _) = project_dir(&s, &id, &c).await?;
-    let path = main_compose(&dir).ok_or_else(|| bad("aucun fichier compose dans le projet"))?;
-    let text = std::fs::read_to_string(&path).map_err(|e| internal(e.to_string()))?;
+    let (path, text) = read_main_compose(&dir).await?;
     let catalog = crate::plan::addons::catalog();
     let provider = catalog.providers.get(crate::plan::addons::platform_provider(&b.provider)).ok_or_else(|| bad(format!("fournisseur `{}` inconnu", b.provider)))?;
     if !b.plan.is_empty() && !provider.plans.iter().any(|p| p.slug == b.plan) {
@@ -1017,7 +1101,7 @@ async fn local_addon(AxState(s): AxState<Shared>, UrlPath(id): UrlPath<String>, 
         Entry { key: "private", value: (!b.private).then(|| "false".to_string()) },
     ];
     let out = crate::compose::edit::set_xclever(&text, &b.service, &entries).map_err(bad)?;
-    std::fs::write(&path, &out).map_err(|e| internal(e.to_string()))?;
+    tokio::fs::write(&path, &out).await.map_err(|e| internal(e.to_string()))?;
     Ok(Json(json!({ "ok": true, "path": path.strip_prefix(&dir).unwrap_or(&path).to_string_lossy() })))
 }
 
@@ -1183,7 +1267,7 @@ mod tests {
         let (s, _, _d) = state(true);
         let tokens = super::super::ClientTokens::Bearer("x".into());
         // Jetons « validés » d'avance, avec leur liste de propriétaires.
-        s.validated.lock().unwrap().insert(tokens.key(), super::super::Validated { api: crate::exec::platform::Api::new(String::new(), clevercloud_sdk::Credentials::Bearer { token: "x".into() }), user: Some("user_1".into()), email: None, owners: vec!["user_1".into(), "orga_mine".into()], at: std::time::Instant::now() });
+        s.validated.lock().unwrap().insert(tokens.key(), super::super::Validated { api: crate::exec::platform::Api::new(String::new(), clevercloud_sdk::Credentials::Bearer { token: "x".into() }), user: Some("user_1".into()), email: None, owners: ["user_1", "orga_mine"].iter().map(|id| crate::exec::platform::OrgInfo { id: id.to_string(), name: id.to_string(), personal: id.starts_with("user_") }).collect(), at: std::time::Instant::now() });
         let call = |org: &'static str| {
             let s = s.clone();
             async move { app(&s).oneshot(request("GET", "/api/platform/projects/demo/assets", REMOTE, &[("x-cc-org", org)], true, None)).await.unwrap().status() }
@@ -1272,6 +1356,59 @@ mod tests {
         // Même origine : la requête passe la garde (400 : corps incomplet).
         assert_eq!(call("PUT", down.clone(), vec![("origin", "http://127.0.0.1:8080"), ("sec-fetch-site", "same-origin")]).await, StatusCode::UNPROCESSABLE_ENTITY);
         assert_eq!(call("PUT", down, vec![]).await, StatusCode::UNPROCESSABLE_ENTITY);
+    }
+
+    /// Retour après la danse OAuth : seul un chemin de ce serveur qui
+    /// commence par un unique `/` passe ; les formes qu'un navigateur
+    /// lirait comme `//hôte` sont refusées.
+    #[test]
+    fn oauth_return_must_stay_on_this_server() {
+        assert!(is_local_return("/"));
+        assert!(is_local_return("/ui/?cc_login=abc"));
+        for bad in ["//evil.example", "/\\evil.example", "/\tt/evil.example", "/\n/evil.example", "/a//b", "evil", "https://evil.example"] {
+            assert!(!is_local_return(bad), "{bad:?} accepté");
+        }
+    }
+
+    #[tokio::test]
+    async fn login_refuses_backslash_return() {
+        let (s, _, _d) = state(true);
+        let req = request("POST", "/api/session/login", LOOPBACK, &[], false, Some(r#"{"return":"/\\evil.example"}"#.into()));
+        assert_eq!(app(&s).oneshot(req).await.unwrap().status(), StatusCode::BAD_REQUEST);
+    }
+
+    /// Les projets du poste (répertoire de lancement) ne sont jamais servis
+    /// à un client à jetons, même authentifié.
+    #[tokio::test]
+    async fn host_projects_are_hidden_from_token_clients() {
+        let (s, id, _d) = state(true);
+        let tokens = super::super::ClientTokens::Bearer("x".into());
+        s.validated.lock().unwrap().insert(tokens.key(), super::super::Validated { api: crate::exec::platform::Api::new(String::new(), clevercloud_sdk::Credentials::Bearer { token: "x".into() }), user: Some("user_1".into()), email: None, owners: Vec::new(), at: std::time::Instant::now() });
+        let get = |uri: String, tokens: bool| {
+            let s = s.clone();
+            async move { app(&s).oneshot(request("GET", &uri, REMOTE, &[], tokens, None)).await.unwrap() }
+        };
+        assert_eq!(get(format!("/api/local/{id}/file?path=compose.yaml"), true).await.status(), StatusCode::NOT_FOUND);
+        let list = get("/api/local".into(), true).await;
+        assert_eq!(list.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(list.into_body(), usize::MAX).await.unwrap();
+        let v: J = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["projects"].as_array().map(Vec::len), Some(0), "{v}");
+    }
+
+    /// Derrière un proxy interne, la limite porte sur l'adresse que le
+    /// proxy a ajoutée ; un pair public n'est pas cru sur parole.
+    #[test]
+    fn client_ip_uses_the_proxy_entry_only_from_internal_peers() {
+        let mut h = axum::http::HeaderMap::new();
+        h.insert("x-forwarded-for", "6.6.6.6, 198.51.100.4".parse().unwrap());
+        let ip = |s: &str| s.parse::<std::net::IpAddr>().unwrap();
+        assert_eq!(client_ip(&h, Some("10.0.0.5:1234".parse().unwrap())), Some(ip("198.51.100.4")));
+        assert_eq!(client_ip(&h, Some(LOOPBACK.parse().unwrap())), Some(ip("198.51.100.4")));
+        assert_eq!(client_ip(&h, Some(REMOTE.parse().unwrap())), Some(ip("203.0.113.7")));
+        let none = axum::http::HeaderMap::new();
+        assert_eq!(client_ip(&none, Some("10.0.0.5:1234".parse().unwrap())), Some(ip("10.0.0.5")));
+        assert_eq!(client_ip(&none, None), None);
     }
 
     #[tokio::test]

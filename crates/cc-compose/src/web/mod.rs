@@ -42,8 +42,9 @@ struct Validated {
     /// Propriétaires que ces jetons peuvent viser : l'espace personnel
     /// (`user_…`) et les organisations (`orga_…`), lus à la validation.
     /// `X-CC-Org` doit en faire partie avant tout accès qui ne passe pas
-    /// par l'API Clever Cloud (bucket d'assets du serveur).
-    owners: Vec<String>,
+    /// par l'API Clever Cloud (bucket d'assets du serveur). Servis aussi
+    /// tels quels par `/api/orgs` pendant la durée du cache.
+    owners: Vec<crate::exec::platform::OrgInfo>,
     at: std::time::Instant,
 }
 
@@ -201,7 +202,8 @@ impl Limiter {
         Limiter { window, max, hits: Default::default() }
     }
 
-    /// Compte un événement pour `ip` ; `false` si la fenêtre est pleine.
+    /// Compte un événement pour `ip` (adresse du client, voir
+    /// `api::client_ip`) ; `false` si la fenêtre est pleine.
     /// Sans adresse (pas de `ConnectInfo`), rien n'est limité.
     pub fn allow(&self, ip: Option<std::net::IpAddr>) -> bool {
         let Some(ip) = ip else { return true };
@@ -316,8 +318,8 @@ impl State {
                 return Err(format!("jetons refusés par Clever Cloud : {e}"));
             }
         };
-        let owners: Vec<String> = match api.organisations().await {
-            Ok(orgs) => orgs.into_iter().map(|o| o.id).collect(),
+        let owners = match api.organisations().await {
+            Ok(orgs) => orgs,
             Err(e) => {
                 slog(&format!("organisations du client illisibles : {e}"));
                 return Err(format!("organisations du client illisibles : {e}"));
@@ -335,18 +337,30 @@ impl State {
     /// du serveur, requête du poste) n'est pas restreint ici.
     pub fn may_own(&self, c: &api::Client, owner: &str) -> bool {
         let Some(t) = c.tokens.as_ref() else { return true };
-        self.validated.lock().unwrap_or_else(|e| e.into_inner()).get(&t.key()).is_some_and(|v| v.owners.iter().any(|o| o == owner))
+        self.validated.lock().unwrap_or_else(|e| e.into_inner()).get(&t.key()).is_some_and(|v| v.owners.iter().any(|o| o.id == owner))
+    }
+
+    /// Organisations d'un client à jetons lues à la validation (encore
+    /// dans le cache) ; `None` pour un client sans jetons.
+    pub fn cached_orgs(&self, c: &api::Client) -> Option<Vec<crate::exec::platform::OrgInfo>> {
+        let t = c.tokens.as_ref()?;
+        self.validated.lock().unwrap_or_else(|e| e.into_inner()).get(&t.key()).filter(|v| v.at.elapsed() < VALIDATION_TTL).map(|v| v.owners.clone())
     }
 
     /// Qui dépose ou consulte un projet : l'id Clever Cloud du client à
     /// jetons (validés), `None` pour un client sans jetons servi par les
-    /// identifiants du serveur. Erreur si rien n'est utilisable.
+    /// identifiants du serveur (requête du poste : `api_for` refuse les
+    /// autres). Erreur si rien n'est utilisable. Un client à jetons sans
+    /// id lisible est refusé : `None` lui ouvrirait les projets du poste.
     pub async fn owner_of(&self, c: &api::Client) -> Result<Option<String>, String> {
         let Some(t) = c.tokens.as_ref() else {
             return self.api_for(c).await.map(|_| None);
         };
         self.api_for(c).await?;
-        Ok(self.validated.lock().unwrap_or_else(|e| e.into_inner()).get(&t.key()).and_then(|v| v.user.clone()))
+        match self.validated.lock().unwrap_or_else(|e| e.into_inner()).get(&t.key()).and_then(|v| v.user.clone()) {
+            Some(u) => Ok(Some(u)),
+            None => Err("jetons valides mais utilisateur sans identifiant (/v2/self) : projets locaux indisponibles".to_string()),
+        }
     }
 }
 

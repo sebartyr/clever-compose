@@ -104,8 +104,15 @@ fn load_inner(opts: &Options) -> Result<(Project, Vec<Diagnostic>), (Diagnostic,
 
 /// Environnement du projet : le shell, puis `.env` sans écraser
 /// (compose-go `WithOsEnv` puis `WithDotEnv`).
+///
+/// Projet confiné (déposé sur un serveur) : l'environnement du processus
+/// n'y entre pas. Il porte les identifiants du serveur
+/// (`CLEVER_SECRET`, `CLEVER_COMPOSE_API_TOKEN`, `CLEVER_CONSUMER_SECRET`…),
+/// que l'interpolation, une entrée `environment` sans valeur ou un `KEY`
+/// seul d'`env_file` recopieraient dans le plan, puis dans l'application
+/// déployée du client. Seuls les fichiers d'environnement du projet comptent.
 fn project_env(opts: &Options) -> Result<Vars, Diagnostic> {
-    let mut env: Vars = std::env::vars().collect();
+    let mut env: Vars = if opts.confine { Vars::new() } else { std::env::vars().collect() };
     let files: Vec<PathBuf> = if opts.env_files.is_empty() {
         let default = opts.project_dir.join(".env");
         if default.is_file() { vec![default] } else { Vec::new() }
@@ -215,4 +222,26 @@ pub fn main_file(opts: &Options) -> Option<PathBuf> {
 
 pub fn project_dir_of(file: &FsPath) -> PathBuf {
     file.parent().map(FsPath::to_path_buf).unwrap_or_else(|| PathBuf::from("."))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Un projet confiné ne voit rien de l'environnement du serveur :
+    /// seules les variables de son `.env` existent.
+    #[test]
+    fn confined_env_ignores_process_environment() {
+        let dir = std::env::temp_dir().join(format!("cc-compose-env-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(".env"), "FROM_DOTENV=1\n").unwrap();
+        let opts = |confine| Options { project_dir: dir.clone(), files: Vec::new(), project_name: None, env_files: Vec::new(), profiles: Vec::new(), confine };
+        // `PATH` existe dans tout environnement de test.
+        assert!(std::env::var_os("PATH").is_some());
+        let open = project_env(&opts(false)).unwrap();
+        assert!(open.contains_key("PATH") && open.contains_key("FROM_DOTENV"));
+        let confined = project_env(&opts(true)).unwrap();
+        assert_eq!(confined.keys().collect::<Vec<_>>(), vec!["FROM_DOTENV"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

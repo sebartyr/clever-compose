@@ -12,14 +12,24 @@ pub struct LocalProject {
     /// Répertoire créé par le serveur (archive) : supprimé à l'oubli.
     pub temporary: bool,
     /// Utilisateur Clever Cloud (id) qui l'a déposé ; `None` : projet du
-    /// serveur lui-même (répertoire de lancement, client local sans
-    /// jetons), visible de tous.
+    /// poste (répertoire de lancement, client local sans jetons), réservé
+    /// aux requêtes du poste.
     pub owner: Option<String>,
 }
 
+/// Un projet n'est visible que de son propriétaire. `owner: None` désigne
+/// le poste (client sans jetons servi par les identifiants du serveur,
+/// `State::owner_of`) : ses projets, répertoires du serveur non confinés,
+/// ne sont jamais servis à un client à jetons, et inversement.
 fn visible(p: &LocalProject, owner: Option<&str>) -> bool {
-    p.owner.is_none() || p.owner.as_deref() == owner
+    p.owner.as_deref() == owner
 }
+
+/// Projets déposés (archives, assets rapatriés) gardés au plus par
+/// propriétaire à jetons, et au total : chacun occupe jusqu'à
+/// [`MAX_EXTRACTED`] sur le disque du serveur tant qu'il n'est pas retiré.
+pub const MAX_DEPOSITED_PER_OWNER: usize = 10;
+pub const MAX_DEPOSITED: usize = 200;
 
 #[derive(Default)]
 pub struct Locals {
@@ -35,6 +45,21 @@ impl Locals {
         format!("{safe}-{n}")
     }
 
+    /// Refus si un dépôt de plus dépasserait les quotas (client à jetons
+    /// seulement ; le poste n'est pas limité).
+    pub fn check_quota(&self, owner: Option<&str>) -> Result<(), String> {
+        let Some(o) = owner else { return Ok(()) };
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let deposited = || inner.values().filter(|p| p.temporary && p.owner.is_some());
+        if deposited().filter(|p| p.owner.as_deref() == Some(o)).count() >= MAX_DEPOSITED_PER_OWNER {
+            return Err(format!("au plus {MAX_DEPOSITED_PER_OWNER} projets déposés par utilisateur : retirez-en un avant d'en déposer un autre"));
+        }
+        if deposited().count() >= MAX_DEPOSITED {
+            return Err(format!("ce serveur garde déjà {MAX_DEPOSITED} projets déposés : réessayez plus tard"));
+        }
+        Ok(())
+    }
+
     pub fn add_dir(&self, dir: PathBuf, temporary: bool, owner: Option<&str>) -> Result<String, String> {
         // `~` et chemins relatifs au lancement, comme dans un shell.
         let dir = match dir.to_str().and_then(|s| s.strip_prefix("~/")) {
@@ -47,6 +72,9 @@ impl Locals {
         }
         if !temporary && !["compose.yaml", "compose.yml", "docker-compose.yaml", "docker-compose.yml"].iter().any(|f| dir.join(f).is_file()) {
             return Err(format!("{} : aucun compose.yaml / docker-compose.yml", dir.display()));
+        }
+        if temporary {
+            self.check_quota(owner)?;
         }
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(p) = inner.values().find(|p| p.dir == dir && visible(p, owner)) {
@@ -61,6 +89,7 @@ impl Locals {
     /// répertoire temporaire et l'enregistre. Si l'archive contient un seul
     /// répertoire racine, c'est lui le projet.
     pub fn add_archive(&self, name: &str, bytes: &[u8], owner: Option<&str>) -> Result<String, String> {
+        self.check_quota(owner)?;
         let stem = Path::new(name).file_name().and_then(|s| s.to_str()).unwrap_or("archive").trim_end_matches(".zip").trim_end_matches(".tgz").trim_end_matches(".tar.gz").trim_end_matches(".tar").to_string();
         let safe_stem: String = stem.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' { c } else { '-' }).collect();
         let root = fresh_temp_dir("archive")?;
@@ -273,6 +302,52 @@ mod tests {
         let _ = std::fs::remove_dir_all(&foreign);
     }
 
+    /// Les projets du poste (`owner: None`) ne sont servis qu'au poste ;
+    /// ceux d'un utilisateur à lui seul.
+    #[test]
+    fn projects_are_visible_to_their_owner_only() {
+        let locals = Locals::default();
+        // Hors de `TEMP_PREFIX` : `oversized_archive_is_refused_and_cleaned`
+        // compte ces racines en parallèle.
+        let root = std::fs::canonicalize(std::env::temp_dir()).unwrap().join(format!("cc-compose-test-vis-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("compose.yaml"), "services: {}\n").unwrap();
+        let host = locals.add_dir(root.clone(), false, None).unwrap();
+        assert!(locals.get(&host, None).is_some());
+        assert!(locals.get(&host, Some("user_a")).is_none());
+        assert!(locals.list(Some("user_a")).is_empty());
+        assert!(!locals.remove(&host, Some("user_a")));
+        let a = root.join("a");
+        std::fs::create_dir_all(&a).unwrap();
+        let mine = locals.add_dir(a, true, Some("user_a")).unwrap();
+        assert_eq!(locals.get(&mine, Some("user_a")).map(|(_, confine)| confine), Some(true));
+        assert!(locals.get(&mine, None).is_none());
+        assert!(locals.get(&mine, Some("user_b")).is_none());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Un client à jetons ne dépose pas sans limite.
+    #[test]
+    fn deposits_are_capped_per_owner() {
+        let locals = Locals::default();
+        // Hors de `TEMP_PREFIX` : `oversized_archive_is_refused_and_cleaned`
+        // compte ces racines en parallèle.
+        let root = std::fs::canonicalize(std::env::temp_dir()).unwrap().join(format!("cc-compose-test-quota-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        for i in 0..MAX_DEPOSITED_PER_OWNER {
+            let d = root.join(format!("p{i}"));
+            std::fs::create_dir_all(&d).unwrap();
+            locals.add_dir(d, true, Some("user_a")).unwrap();
+        }
+        let extra = root.join("extra");
+        std::fs::create_dir_all(&extra).unwrap();
+        let err = locals.add_dir(extra.clone(), true, Some("user_a")).unwrap_err();
+        assert!(err.contains("au plus"), "{err}");
+        assert!(locals.add_dir(extra.clone(), true, Some("user_b")).is_ok());
+        assert!(locals.add_dir(extra, true, None).is_ok());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// Une archive qui décompresse au-delà des bornes est refusée et ne
     /// laisse rien derrière elle.
     #[test]
@@ -293,10 +368,13 @@ mod tests {
             w.write_all(&[0]).unwrap();
             w.finish().unwrap();
         }
-        let before: Vec<PathBuf> = std::fs::read_dir(std::env::temp_dir()).unwrap().filter_map(|e| e.ok().map(|e| e.path())).filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with(TEMP_PREFIX))).collect();
+        // Seules les racines d'archives comptent (`fresh_temp_dir("archive")`) :
+        // les autres tests créent les leurs en parallèle.
+        let archive_roots = || -> Vec<PathBuf> { std::fs::read_dir(std::env::temp_dir()).unwrap().filter_map(|e| e.ok().map(|e| e.path())).filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with(&format!("{TEMP_PREFIX}archive-")))).collect() };
+        let before = archive_roots();
         let err = locals.add_archive("bomb.zip", buf.get_ref(), None).unwrap_err();
         assert!(err.contains("dépasse"), "{err}");
-        let after: Vec<PathBuf> = std::fs::read_dir(std::env::temp_dir()).unwrap().filter_map(|e| e.ok().map(|e| e.path())).filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with(TEMP_PREFIX))).collect();
+        let after = archive_roots();
         assert_eq!(before, after, "la racine temporaire de l'archive refusée est supprimée");
 
         // tar : trop d'entrées.

@@ -248,7 +248,12 @@ async fn wait_callback(listener: &tokio::net::TcpListener, expected_token: &str)
     loop {
         let (mut sock, _) = listener.accept().await.map_err(|e| e.to_string())?;
         let mut buf = vec![0u8; 8192];
-        let n = sock.read(&mut buf).await.unwrap_or(0);
+        // Une connexion muette ne bloque pas l'attente du vrai retour : elle
+        // est abandonnée après quelques secondes.
+        let n = match tokio::time::timeout(CALLBACK_READ_TIMEOUT, sock.read(&mut buf)).await {
+            Ok(Ok(n)) => n,
+            _ => continue,
+        };
         let req = String::from_utf8_lossy(&buf[..n]);
         let target = req.lines().next().and_then(|l| l.split_whitespace().nth(1)).unwrap_or("");
         let query = target.split_once('?').map(|(_, q)| q).unwrap_or("");
@@ -263,13 +268,20 @@ async fn wait_callback(listener: &tokio::net::TcpListener, expected_token: &str)
     }
 }
 
+/// Délai de lecture d'une requête sur le callback local.
+const CALLBACK_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
 fn percent_decode(s: &str) -> String {
     let b = s.as_bytes();
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
     while i < b.len() {
         if b[i] == b'%' && i + 2 < b.len() {
-            if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
+            // Sur les octets : `%` suivi d'un caractère multi-octets ne doit
+            // pas couper la chaîne au milieu d'un caractère.
+            let (h, l) = (b[i + 1], b[i + 2]);
+            if h.is_ascii_hexdigit() && l.is_ascii_hexdigit() {
+                let v = (hex(h) << 4) | hex(l);
                 out.push(v);
                 i += 3;
                 continue;
@@ -279,4 +291,26 @@ fn percent_decode(s: &str) -> String {
         i += 1;
     }
     String::from_utf8_lossy(&out).to_string()
+}
+
+fn hex(c: u8) -> u8 {
+    match c {
+        b'0'..=b'9' => c - b'0',
+        b'a'..=b'f' => c - b'a' + 10,
+        _ => c - b'A' + 10,
+    }
+}
+
+#[cfg(test)]
+mod callback_tests {
+    use super::percent_decode;
+
+    #[test]
+    fn percent_decode_survives_multibyte_after_percent() {
+        assert_eq!(percent_decode("a%20b"), "a b");
+        assert_eq!(percent_decode("%aé"), "%aé");
+        assert_eq!(percent_decode("%éa"), "%éa");
+        assert_eq!(percent_decode("x%4"), "x%4");
+        assert_eq!(percent_decode("%C3%A9"), "é");
+    }
 }
