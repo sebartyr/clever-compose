@@ -13,8 +13,8 @@ NG_default="$(clever ng get 'gitea-default' -o "$ORG" -F json | jq -r .id)"
 
 # Addons managés (facturés selon le plan)
 clever addon create 'postgresql-addon' 'gitea-db' --plan 'xxs_sml' --region 'par' --addon-version '17' -o "$ORG"
-ADDON_db="$(clever addon list -o "$ORG" -F json | jq -r '.[] | select(.name == "gitea-db") | .addonId')"
-ADDON_REAL_db="$(clever addon list -o "$ORG" -F json | jq -r '.[] | select(.name == "gitea-db") | .realId')"
+ADDON_db="$(clever addon list -o "$ORG" -F json | jq -r --arg n 'gitea-db' '.[] | select(.name == $n) | .addonId')"
+ADDON_REAL_db="$(clever addon list -o "$ORG" -F json | jq -r --arg n 'gitea-db' '.[] | select(.name == $n) | .realId')"
 
 # Applications, créées sans déploiement
 APP_gitea="$(clever create -t docker 'gitea-gitea' -o "$ORG" -r 'par' -F json | jq -r .id)"

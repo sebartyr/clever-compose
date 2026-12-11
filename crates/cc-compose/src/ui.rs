@@ -241,10 +241,13 @@ impl Ui {
 }
 
 /// Une valeur d'environnement du plan en clair : les littéraux tels quels,
-/// chaque référence décrite entre chevrons.
+/// chaque référence décrite entre chevrons, puis les mots de passe d'URL et
+/// les paramètres sensibles masqués ([`redact`]) : le résumé part sur
+/// stdout et dans les journaux de CI, et une valeur de `.env` interpolée au
+/// chargement y est un littéral.
 fn describe_template(t: &cc_compose_model::plan::Template) -> String {
     use cc_compose_model::plan::{Reference, Segment};
-    t.0.iter()
+    let described: String = t.0.iter()
         .map(|seg| match seg {
             Segment::Literal(l) => l.clone(),
             Segment::Ref(Reference::MemberFqdn { member }) => {
@@ -254,5 +257,64 @@ fn describe_template(t: &cc_compose_model::plan::Template) -> String {
             Segment::Ref(Reference::AddonEnv { addon, var }) => format!("<{var} de l'addon {}, expansée au démarrage>", addon.0.trim_start_matches("addon/")),
             Segment::Ref(Reference::Secret { name }) => format!("<secret {name}>"),
         })
-        .collect()
+        .collect();
+    redact(&described)
+}
+
+/// Masque `***` le mot de passe d'une URL (`scheme://user:mdp@hôte`) et la
+/// valeur des paramètres de requête sensibles (`password=`, `token=`…). Une
+/// référence déjà décrite (`<secret x>`) reste lisible.
+fn redact(s: &str) -> String {
+    const KEYS: [&str; 10] = ["password", "passwd", "pass", "pwd", "secret", "token", "access_token", "api_key", "apikey", "key"];
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    // Mots de passe dans l'autorité des URL.
+    while let Some(i) = rest.find("://") {
+        let (head, tail) = rest.split_at(i + 3);
+        out.push_str(head);
+        let end = tail.find(['/', '?', '#']).unwrap_or(tail.len());
+        let authority = &tail[..end];
+        match authority.rfind('@').and_then(|at| authority[..at].split_once(':').map(|(u, p)| (u, p, at))) {
+            Some((user, pass, at)) if !(pass.starts_with('<') && pass.ends_with('>')) => {
+                out.push_str(user);
+                out.push_str(":***");
+                out.push_str(&authority[at..]);
+            }
+            _ => out.push_str(authority),
+        }
+        rest = &tail[end..];
+    }
+    out.push_str(rest);
+    // Paramètres `clé=valeur` sensibles (après `?`, `&` ou `;`).
+    let mut masked = String::with_capacity(out.len());
+    let mut chars = out.as_str();
+    while let Some(i) = chars.find(['?', '&', ';']) {
+        masked.push_str(&chars[..=i]);
+        chars = &chars[i + 1..];
+        let end = chars.find(['&', ';', '#']).unwrap_or(chars.len());
+        match chars[..end].split_once('=') {
+            Some((k, v)) if KEYS.contains(&k.to_ascii_lowercase().as_str()) && !(v.starts_with('<') && v.ends_with('>')) && !v.is_empty() => {
+                masked.push_str(k);
+                masked.push_str("=***");
+            }
+            _ => masked.push_str(&chars[..end]),
+        }
+        chars = &chars[end..];
+    }
+    masked.push_str(chars);
+    masked
+}
+
+#[cfg(test)]
+mod tests {
+    use super::redact;
+
+    #[test]
+    fn redact_hides_url_passwords_and_sensitive_params() {
+        assert_eq!(redact("postgres://app:hunter2@<FQDN de db dans le network group default>/app"), "postgres://app:***@<FQDN de db dans le network group default>/app");
+        assert_eq!(redact("postgres://app:<secret pg>@db/app"), "postgres://app:<secret pg>@db/app");
+        assert_eq!(redact("http://<FQDN de api>:8080/v1?x=1&token=abc&y=2"), "http://<FQDN de api>:8080/v1?x=1&token=***&y=2");
+        assert_eq!(redact("redis://<FQDN de r>:6379"), "redis://<FQDN de r>:6379");
+        assert_eq!(redact("<FQDN de db>"), "<FQDN de db>");
+    }
 }

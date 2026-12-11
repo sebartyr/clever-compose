@@ -18,6 +18,53 @@ pub fn ident(s: &str) -> String {
     out
 }
 
+/// Garde-fou des émetteurs : [`ident`] replie `-` et `.` sur `_`, donc
+/// `api-v1` et `api_v1` (deux noms Compose valides) donneraient la même
+/// ressource Terraform et la même variable shell, la seconde écrasant la
+/// première. Refus explicite, avec les noms en conflit.
+pub fn check_idents(plan: &Plan) -> Result<(), crate::diagnostic::Diagnostic> {
+    use std::collections::BTreeMap;
+    // (espace, identifiant) -> noms d'origine distincts
+    let mut seen: BTreeMap<(&str, String), Vec<String>> = BTreeMap::new();
+    let mut add = |space: &'static str, id: String, original: String| {
+        let v = seen.entry((space, id)).or_default();
+        if !v.contains(&original) {
+            v.push(original);
+        }
+    };
+    for r in &plan.resources {
+        match r {
+            Resource::App(a) => {
+                add("service", ident(&a.service), a.service.clone());
+                for b in &a.secrets {
+                    if let cc_compose_model::plan::SecretSource::Environment { var } = &b.source {
+                        add("variable", format!("secret_{}", ident(&var.to_lowercase())), format!("variable {var}"));
+                    }
+                }
+            }
+            Resource::NetworkGroup(g) => add("réseau", ident(&g.network), g.network.clone()),
+            Resource::Addon(a) => {
+                add("addon", ident(&a.service), a.service.clone());
+                add("variable", format!("addon_{}_id", ident(&a.service)), format!("addon {}", a.service));
+                add("variable", format!("addon_{}_real_id", ident(&a.service)), format!("addon {}", a.service));
+                for b in &a.buckets {
+                    add("bucket", format!("{}_{}", ident(&a.service), ident(b)), format!("{}/{b}", a.service));
+                }
+            }
+            _ => {}
+        }
+    }
+    let clashes: Vec<String> = seen
+        .into_iter()
+        .filter(|(_, v)| v.len() > 1)
+        .map(|((space, id), v)| format!("{space} `{id}` ← {}", v.iter().map(|n| format!("`{n}`")).collect::<Vec<_>>().join(", ")))
+        .collect();
+    if clashes.is_empty() {
+        return Ok(());
+    }
+    Err(crate::diagnostic::Diagnostic::error("export-ident-collision", format!("noms confondus une fois réduits à [A-Za-z0-9_] (ressources Terraform, variables shell) : {} ; renommez l'un d'eux", clashes.join(" ; "))))
+}
+
 /// Le service d'un membre `member/<service>@<réseau>` et son réseau.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MemberKind {
@@ -37,4 +84,22 @@ pub fn member_parts(plan: &Plan, member: &str) -> Option<(MemberKind, String, St
         }
         _ => None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cc_compose_model::plan::*;
+
+    #[test]
+    fn ident_collisions_are_refused() {
+        let mut plan: Plan = serde_json::from_value(serde_json::json!({ "project": "p", "spec_hash": "h", "resources": [] })).unwrap();
+        assert!(check_idents(&plan).is_ok());
+        for svc in ["api-v1", "api_v1"] {
+            let ng: NetworkGroup = serde_json::from_value(serde_json::json!({ "id": format!("ng/{svc}"), "network": svc, "name": svc, "tags": [] })).unwrap();
+            plan.resources.push(Resource::NetworkGroup(ng));
+        }
+        let e = check_idents(&plan).unwrap_err();
+        assert!(e.message.contains("`api_v1` ← `api-v1`, `api_v1`"), "{}", e.message);
+    }
 }

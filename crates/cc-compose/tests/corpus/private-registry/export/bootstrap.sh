@@ -13,12 +13,15 @@ NG_default="$(clever ng get 'private-registry-default' -o "$ORG" -F json | jq -r
 
 # Addons managés (facturés selon le plan)
 clever addon create 'es-addon' 'private-registry-search' --plan 'xs' --region 'par' --addon-version '8' -o "$ORG"
-ADDON_search="$(clever addon list -o "$ORG" -F json | jq -r '.[] | select(.name == "private-registry-search") | .addonId')"
-ADDON_REAL_search="$(clever addon list -o "$ORG" -F json | jq -r '.[] | select(.name == "private-registry-search") | .realId')"
+ADDON_search="$(clever addon list -o "$ORG" -F json | jq -r --arg n 'private-registry-search' '.[] | select(.name == $n) | .addonId')"
+ADDON_REAL_search="$(clever addon list -o "$ORG" -F json | jq -r --arg n 'private-registry-search' '.[] | select(.name == $n) | .realId')"
 
 # Applications, créées sans déploiement
 APP_app="$(clever create -t docker 'private-registry-app' -o "$ORG" -r 'par' -F json | jq -r .id)"
 clever scale --app "$APP_app" --min-flavor 'XS' --max-flavor 'XS' --min-instances 1 --max-instances 1
+clever env set --app "$APP_app" CC_DOCKER_LOGIN_SERVER 'ghcr.io'
+clever env set --app "$APP_app" CC_DOCKER_LOGIN_USERNAME "${REGISTRY_GHCR_IO_USER:?utilisateur du registre privé requis}"
+clever env set --app "$APP_app" CC_DOCKER_LOGIN_PASSWORD "${REGISTRY_GHCR_IO_PASSWORD:?mot de passe du registre privé requis}"
 # tag : compose-project=private-registry
 # tag : compose-service=app
 # tag : compose-spec=2e1635890a217ca2cfc876398bf542ca

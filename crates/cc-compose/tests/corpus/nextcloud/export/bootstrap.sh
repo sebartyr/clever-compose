@@ -13,8 +13,8 @@ NG_default="$(clever ng get 'nextcloud-default' -o "$ORG" -F json | jq -r .id)"
 
 # Addons managés (facturés selon le plan)
 clever addon create 'postgresql-addon' 'nextcloud-db' --plan 'xxs_sml' --region 'par' --addon-version '17' -o "$ORG"
-ADDON_db="$(clever addon list -o "$ORG" -F json | jq -r '.[] | select(.name == "nextcloud-db") | .addonId')"
-ADDON_REAL_db="$(clever addon list -o "$ORG" -F json | jq -r '.[] | select(.name == "nextcloud-db") | .realId')"
+ADDON_db="$(clever addon list -o "$ORG" -F json | jq -r --arg n 'nextcloud-db' '.[] | select(.name == $n) | .addonId')"
+ADDON_REAL_db="$(clever addon list -o "$ORG" -F json | jq -r --arg n 'nextcloud-db' '.[] | select(.name == $n) | .realId')"
 
 # Applications, créées sans déploiement
 APP_nc="$(clever create -t docker 'nextcloud-nc' -o "$ORG" -r 'par' -F json | jq -r .id)"

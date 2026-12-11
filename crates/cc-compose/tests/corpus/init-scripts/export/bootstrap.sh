@@ -13,8 +13,8 @@ NG_default="$(clever ng get 'init-scripts-default' -o "$ORG" -F json | jq -r .id
 
 # Addons managés (facturés selon le plan)
 clever addon create 'postgresql-addon' 'init-scripts-db' --plan 'xxs_sml' --region 'par' --addon-version '15' -o "$ORG"
-ADDON_db="$(clever addon list -o "$ORG" -F json | jq -r '.[] | select(.name == "init-scripts-db") | .addonId')"
-ADDON_REAL_db="$(clever addon list -o "$ORG" -F json | jq -r '.[] | select(.name == "init-scripts-db") | .realId')"
+ADDON_db="$(clever addon list -o "$ORG" -F json | jq -r --arg n 'init-scripts-db' '.[] | select(.name == $n) | .addonId')"
+ADDON_REAL_db="$(clever addon list -o "$ORG" -F json | jq -r --arg n 'init-scripts-db' '.[] | select(.name == $n) | .realId')"
 
 # Applications, créées sans déploiement
 APP_db_init="$(clever create -t docker 'init-scripts-db-init' -o "$ORG" -r 'par' --task '' -F json | jq -r .id)"

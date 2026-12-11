@@ -13,11 +13,11 @@ NG_default="$(clever ng get 'xclever-environment-default' -o "$ORG" -F json | jq
 
 # Addons managés (facturés selon le plan)
 clever addon create 'postgresql-addon' 'xclever-environment-db1' --plan 'xxs_sml' --region 'par' --addon-version '18' -o "$ORG"
-ADDON_db1="$(clever addon list -o "$ORG" -F json | jq -r '.[] | select(.name == "xclever-environment-db1") | .addonId')"
-ADDON_REAL_db1="$(clever addon list -o "$ORG" -F json | jq -r '.[] | select(.name == "xclever-environment-db1") | .realId')"
+ADDON_db1="$(clever addon list -o "$ORG" -F json | jq -r --arg n 'xclever-environment-db1' '.[] | select(.name == $n) | .addonId')"
+ADDON_REAL_db1="$(clever addon list -o "$ORG" -F json | jq -r --arg n 'xclever-environment-db1' '.[] | select(.name == $n) | .realId')"
 clever addon create 'postgresql-addon' 'xclever-environment-db2' --plan 'xxs_sml' --region 'par' --addon-version '18' -o "$ORG"
-ADDON_db2="$(clever addon list -o "$ORG" -F json | jq -r '.[] | select(.name == "xclever-environment-db2") | .addonId')"
-ADDON_REAL_db2="$(clever addon list -o "$ORG" -F json | jq -r '.[] | select(.name == "xclever-environment-db2") | .realId')"
+ADDON_db2="$(clever addon list -o "$ORG" -F json | jq -r --arg n 'xclever-environment-db2' '.[] | select(.name == $n) | .addonId')"
+ADDON_REAL_db2="$(clever addon list -o "$ORG" -F json | jq -r --arg n 'xclever-environment-db2' '.[] | select(.name == $n) | .realId')"
 
 # Applications, créées sans déploiement
 APP_app="$(clever create -t docker 'xclever-environment-app' -o "$ORG" -r 'par' -F json | jq -r .id)"

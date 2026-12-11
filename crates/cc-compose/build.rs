@@ -25,8 +25,20 @@ fn main() {
     let dirty = std::process::Command::new("git").args(["status", "--porcelain", "--untracked-files=no"]).output().ok().is_some_and(|o| !o.stdout.is_empty());
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
     println!("cargo:rustc-env=CLEVER_COMPOSE_BUILD_STAMP={}{} {}", commit, if dirty { "+" } else { "" }, now);
-    println!("cargo:rerun-if-changed=../../.git/HEAD");
-    println!("cargo:rerun-if-changed=../../.git/index");
+    // Fichiers de git à surveiller, demandés à git lui-même : dans un
+    // worktree, `.git` est un fichier ; hors dépôt (archive), il n'y a rien.
+    // Un chemin `rerun-if-changed` absent ferait relancer le script (donc
+    // l'empreinte horodatée, la recompilation et le build de l'interface) à
+    // chaque `cargo build`.
+    for name in ["HEAD", "index"] {
+        let path = std::process::Command::new("git").args(["rev-parse", "--git-path", name]).output().ok().filter(|o| o.status.success()).map(|o| PathBuf::from(String::from_utf8_lossy(&o.stdout).trim()));
+        if let Some(p) = path {
+            let p = if p.is_absolute() { p } else { PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(p) };
+            if p.exists() {
+                println!("cargo:rerun-if-changed={}", p.display());
+            }
+        }
+    }
     let out = PathBuf::from(std::env::var("OUT_DIR").unwrap()).join("cc-shim");
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
     if std::env::var_os("CARGO_FEATURE_UI").is_some() {
@@ -71,6 +83,11 @@ fn build_ui(root: &std::path::Path) {
     if let Some(given) = std::env::var_os("CLEVER_COMPOSE_UI_DIST").map(PathBuf::from) {
         println!("cargo:rerun-if-changed={}", given.display());
         if given.join("index.html").is_file() {
+            // `web/dist` lui-même : déjà en place, surtout ne pas l'effacer
+            // avant de le copier sur lui-même.
+            if std::fs::canonicalize(&given).ok().is_some_and(|g| std::fs::canonicalize(&dist).ok().as_ref() == Some(&g)) {
+                return;
+            }
             let _ = std::fs::remove_dir_all(&dist);
             copy_tree(&given, &dist).expect("copie de CLEVER_COMPOSE_UI_DIST");
             return;

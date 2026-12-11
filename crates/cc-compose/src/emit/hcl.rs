@@ -119,30 +119,50 @@ fn key(k: &str) -> String {
     }
 }
 
-/// Chaîne HCL : les `${` et `%{` d'interpolation sont déjà voulus tels
-/// quels (mêmes règles d'échappement qu'en JSON Terraform).
+/// Chaîne HCL depuis une chaîne de template Terraform JSON (mêmes règles :
+/// `$${` et `%%{` sont des échappements, `${…}` et `%{…}` des séquences
+/// voulues). Hors séquence, `"`, `\` et les contrôles sont échappés ; le
+/// corps d'une séquence est une expression HCL, recopiée telle quelle (ses
+/// chaînes internes portent déjà leurs propres échappements).
 fn quote(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');
-    for c in s.chars() {
+    let mut i = 0;
+    while i < s.len() {
+        let rest = &s[i..];
+        if rest.starts_with("$${") || rest.starts_with("%%{") {
+            out.push_str(&rest[..3]);
+            i += 3;
+            continue;
+        }
+        if rest.starts_with("${") || rest.starts_with("%{") {
+            if let Some(end) = sequence_end(&rest.as_bytes()[2..]) {
+                out.push_str(&rest[..2 + end + 1]);
+                i += 2 + end + 1;
+                continue;
+            }
+        }
+        let c = rest.chars().next().unwrap();
         match c {
             '"' => out.push_str("\\\""),
             '\\' => out.push_str("\\\\"),
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
+            c if c.is_control() => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
             c => out.push(c),
         }
+        i += c.len_utf8();
     }
     out.push('"');
     out
 }
 
-/// `${expr}` seul, accolades équilibrées (interpolations imbriquées et
-/// chaînes internes comprises) : renvoie `expr`.
-fn single_interpolation(s: &str) -> Option<&str> {
-    let body = s.strip_prefix("${")?;
-    let b = body.as_bytes();
+/// Position de l'accolade fermante d'une séquence `${…}` dont `b` est le
+/// corps (accolades équilibrées, chaînes internes comprises).
+fn sequence_end(b: &[u8]) -> Option<usize> {
     let (mut depth, mut in_str, mut i) = (1usize, false, 0usize);
     while i < b.len() {
         match b[i] {
@@ -152,7 +172,7 @@ fn single_interpolation(s: &str) -> Option<&str> {
             b'}' if !in_str => {
                 depth -= 1;
                 if depth == 0 {
-                    return if i == b.len() - 1 { Some(&body[..i]) } else { None };
+                    return Some(i);
                 }
             }
             _ => {}
@@ -160,4 +180,34 @@ fn single_interpolation(s: &str) -> Option<&str> {
         i += 1;
     }
     None
+}
+
+/// `${expr}` seul, accolades équilibrées (interpolations imbriquées et
+/// chaînes internes comprises) : renvoie `expr`.
+fn single_interpolation(s: &str) -> Option<&str> {
+    let body = s.strip_prefix("${")?;
+    let end = sequence_end(body.as_bytes())?;
+    (end == body.len() - 1).then(|| &body[..end])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quote_escapes_outside_sequences_only() {
+        // Échappements de template gardés, guillemets d'une chaîne interne à
+        // une interpolation recopiés tels quels (sinon HCL refuse `\"`).
+        assert_eq!(quote(r#"a${file("${path.module}/x")}b"c"#), r#""a${file("${path.module}/x")}b\"c""#);
+        assert_eq!(quote("$${x} %%{y} 100% pa$s"), r#""$${x} %%{y} 100% pa$s""#);
+        assert_eq!(quote("l1\nl2\\"), r#""l1\nl2\\""#);
+    }
+
+    #[test]
+    fn single_interpolation_is_whole_string() {
+        assert_eq!(single_interpolation("${var.x}"), Some("var.x"));
+        assert_eq!(single_interpolation(r#"${file("${path.module}/a}")}"#), Some(r#"file("${path.module}/a}")"#));
+        assert_eq!(single_interpolation("${a}${b}"), None);
+        assert_eq!(single_interpolation("$${a}"), None);
+    }
 }

@@ -207,7 +207,7 @@ enum Command {
         #[arg(long)]
         no_open: bool,
         /// Port local du callback OAuth ; la base URL du consumer doit être http://127.0.0.1:<port>
-        #[arg(long, default_value_t = 8080, value_name = "PORT")]
+        #[arg(long, default_value_t = DEFAULT_CALLBACK_PORT, env = CALLBACK_PORT_ENV, value_name = "PORT")]
         callback_port: u16,
     },
     /// Oublie les jetons gardés par `login`
@@ -336,6 +336,19 @@ impl ProjectArgs {
     }
 }
 
+/// Port du callback OAuth : celui de la base URL du consumer embarqué.
+const DEFAULT_CALLBACK_PORT: u16 = 8080;
+/// Même réglage que `login --callback-port`, lu aussi par la reconnexion
+/// proposée après un échec d'identifiants.
+const CALLBACK_PORT_ENV: &str = "CLEVER_COMPOSE_CALLBACK_PORT";
+
+fn callback_port_from_env() -> Result<u16, String> {
+    match std::env::var(CALLBACK_PORT_ENV) {
+        Ok(v) => v.trim().parse().map_err(|_| format!("{CALLBACK_PORT_ENV}={v} : port invalide")),
+        Err(_) => Ok(DEFAULT_CALLBACK_PORT),
+    }
+}
+
 fn fail(msg: &str) -> ExitCode {
     cc_compose::ui::Ui::stderr().done(false, msg);
     // Jetons refusés ou absents : proposer la connexion, tout de suite si
@@ -346,7 +359,14 @@ fn fail(msg: &str) -> ExitCode {
             let mut line = String::new();
             let _ = std::io::stdin().read_line(&mut line);
             if matches!(line.trim().to_ascii_lowercase().as_str(), "" | "o" | "oui" | "y" | "yes") {
-                if cmd_login(8080, true) == ExitCode::SUCCESS {
+                let port = match callback_port_from_env() {
+                    Ok(p) => p,
+                    Err(e) => {
+                        cc_compose::ui::Ui::stderr().done(false, &e);
+                        return ExitCode::from(1);
+                    }
+                };
+                if cmd_login(port, true) == ExitCode::SUCCESS {
                     eprintln!("relancez la commande.");
                 }
                 return ExitCode::from(1);
