@@ -81,7 +81,10 @@ pub fn rewrite(key: &str, value: &str, consumer: &str, consumer_service: &Servic
         // Hôte d'une URL.
         if let Some(pos) = rest.find("://") {
             let (before, after) = rest.split_at(pos + 3);
-            let authority_end = after.find(['/', '?', '#']).unwrap_or(after.len());
+            // L'autorité ne déborde pas de l'URL : `postgres://db,postgres://…`
+            // ou `redis://cache --opt/x` désignent bien `db` et `cache`.
+            let url_end = url_len(after);
+            let authority_end = after[..url_end].find(['/', '?', '#']).unwrap_or(url_end);
             let authority = &after[..authority_end];
             let hostport = authority.rsplit('@').next().unwrap_or(authority);
             let host = hostport.split(':').next().unwrap_or(hostport);
@@ -111,8 +114,7 @@ pub fn rewrite(key: &str, value: &str, consumer: &str, consumer_service: &Servic
                     literal.push_str(&rest[..pos]);
                     let url_start = scheme_start(&literal);
                     let scheme = literal.split_off(url_start);
-                    let url_len = url_len(after);
-                    let full = format!("{scheme}://{}", &after[..url_len]);
+                    let full = format!("{scheme}://{}", &after[..url_end]);
                     if let Some(served) = super::addons::served_scheme(provider, &scheme) {
                         diags.push(Diagnostic::warning("addon-scheme", format!("`{key}` : `{scheme}://` devient `{served}://`, le schéma que l'addon `{service}` sert")).with_path(p));
                     }
@@ -121,7 +123,7 @@ pub fn rewrite(key: &str, value: &str, consumer: &str, consumer_service: &Servic
                             segments.push(Segment::Literal(std::mem::take(&mut literal)));
                         }
                         segments.extend(t.0);
-                        rest = &after[url_len..];
+                        rest = &after[url_end..];
                         continue;
                     }
                     literal.push_str(&scheme);
@@ -424,6 +426,11 @@ mod tests {
         assert!(d.items.iter().all(|d| d.code != "addon-scheme"));
         let (v, _) = rewrite_with_public_addon("URLS", "postgres://u:p@db/a,postgres://u:p@other/b", "postgresql-addon");
         assert_eq!(v, "postgres://${POSTGRESQL_ADDON_USER}:${POSTGRESQL_ADDON_PASSWORD}@${POSTGRESQL_ADDON_HOST}:${POSTGRESQL_ADDON_PORT}/${POSTGRESQL_ADDON_DB},postgres://u:p@other/b");
+        // Première URL sans chemin : l'autorité s'arrête à la virgule.
+        let (v, _) = rewrite_with_public_addon("URLS", "postgres://u:p@db,postgres://u:p@other/b", "postgresql-addon");
+        assert_eq!(v, "postgres://${POSTGRESQL_ADDON_USER}:${POSTGRESQL_ADDON_PASSWORD}@${POSTGRESQL_ADDON_HOST}:${POSTGRESQL_ADDON_PORT}/${POSTGRESQL_ADDON_DB},postgres://u:p@other/b");
+        let (v, _) = rewrite_with_public_addon("REDIS_ARGS", "--url redis://db --tls-dir /x", "redis-addon");
+        assert_eq!(v, "--url redis://default:${REDIS_PASSWORD}@${REDIS_HOST}:${REDIS_PORT} --tls-dir /x");
     }
 
     #[test]

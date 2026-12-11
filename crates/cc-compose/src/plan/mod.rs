@@ -1036,7 +1036,11 @@ fn correlate_strict(key: &str, value: &str, infos: &IndexMap<String, (addons::Re
     }
     // Le nom de base doit être désigné comme tel : `DATABASE_CLIENT=postgres`
     // ou `APP_NAME=wordpress` ne sont pas des noms de base.
-    if k == "DB" || k.ends_with("_DB") || k.ends_with("DATABASE") || k.ends_with("DATABASE_NAME") || k.contains("DBNAME") || k.contains("DB_NAME") {
+    // `…NAME` vaut nom de base dans une clé de base (`GITEA__DATABASE__NAME`,
+    // `AUTHENTIK_POSTGRESQL__NAME`), pas ailleurs (`APP_NAME`, `DB_HOSTNAME`).
+    let db_context = ["DB", "DATABASE", "POSTGRES", "MYSQL", "MARIADB", "MONGO", "SQL"].iter().any(|w| k.contains(w));
+    let db_name = k.ends_with("NAME") && db_context && !k.contains("HOST") && !k.contains("SERVER");
+    if k == "DB" || k.ends_with("_DB") || k.ends_with("DATABASE") || db_name || k.contains("DBNAME") || k.contains("DB_NAME") {
         return hinted(Role::Database);
     }
     if k.contains("PORT") {
@@ -1270,6 +1274,9 @@ mod tests {
         assert_eq!(correlate_strict("APP_NAME", "postgres", &infos), Ok(None));
         assert_eq!(correlate_strict("DATABASE_NAME", "postgres", &infos), Ok(Some(("db".into(), addons::Role::Database))));
         assert_eq!(correlate_strict("WORDPRESS_DB_NAME", "postgres", &infos), Ok(Some(("db".into(), addons::Role::Database))));
+        assert_eq!(correlate_strict("GITEA__DATABASE__NAME", "postgres", &infos), Ok(Some(("db".into(), addons::Role::Database))));
+        assert_eq!(correlate_strict("AUTHENTIK_POSTGRESQL__NAME", "postgres", &infos), Ok(Some(("db".into(), addons::Role::Database))));
+        assert_eq!(correlate_strict("DB_HOSTNAME", "postgres", &infos), Ok(None));
         assert_eq!(correlate_strict("DB_USER", "postgres", &infos), Ok(Some(("db".into(), addons::Role::User))));
         assert_eq!(correlate_strict("SECRET", "s3cret", &infos), Ok(Some(("db".into(), addons::Role::Password))));
     }
