@@ -550,7 +550,7 @@ fn plan_service(
                 diags.push(Diagnostic::error("build-dockerfile-inline", "`build.dockerfile_inline` n'est pas supporté").with_path(&p.child("build").child("dockerfile_inline")));
                 return None;
             }
-            let intr = match images::from_dockerfile(FsPath::new(&context), &dockerfile, ctx.images) {
+            let intr = match images::from_dockerfile(FsPath::new(&context), &dockerfile, &b.args, ctx.images) {
                 Ok(i) => i,
                 Err(e) => {
                     diags.push(Diagnostic::error("image-unresolved", format!("{name} : {}", ctx.display(&e))).with_path(&p.child("build")));
@@ -567,10 +567,9 @@ fn plan_service(
                     return None;
                 }
             };
-            // Registre privé = le poste a des identifiants pour cet hôte (une
-            // image privée peut vivre sur ghcr.io comme sur un registre interne).
-            let host = registry::registry_host(image);
-            let private_registry = ctx.private_registries.contains(&host);
+            // Registre privé = le poste a des identifiants pour cet hôte et
+            // l'image les exige (`registry::needs_credentials`).
+            let private_registry = registry::needs_credentials(image, ctx.private_registries, ctx.images);
             (Source::Synthetic { image: image.clone(), private_registry, files: Vec::new(), generated: Vec::new() }, intr)
         }
         (None, None) => {

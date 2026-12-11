@@ -67,11 +67,25 @@ pub fn collect(service: &crate::compose::model::Service, rec: &Recognized, _proj
             let name = FsPath::new(&v.target).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| FsPath::new(&src).file_name().unwrap().to_string_lossy().to_string());
             scripts.push(Script { name, source: display(&src) });
         } else {
-            let mut entries: Vec<_> = std::fs::read_dir(&src).map_err(|e| format!("{} : {e}", display(&src)))?.filter_map(|e| e.ok()).filter(|e| e.file_type().map(|t| t.is_file()).unwrap_or(false)).collect();
+            let mut entries: Vec<_> = std::fs::read_dir(&src).map_err(|e| format!("{} : {e}", display(&src)))?.filter_map(|e| e.ok()).collect();
             entries.sort_by_key(|e| e.file_name());
             for e in entries {
                 let name = e.file_name().to_string_lossy().to_string();
                 if !has_ext(&name, exts) {
+                    continue;
+                }
+                let Ok(kind) = e.file_type() else { continue };
+                if kind.is_symlink() {
+                    // Le lien se résout dans le conteneur, sous le montage :
+                    // seule une cible interne au répertoire monté y est la
+                    // même que sur le poste. Elle est copiée ; toute autre est
+                    // refusée plutôt que copiée depuis le poste.
+                    let shown = display(&e.path().to_string_lossy());
+                    let inside = std::fs::canonicalize(e.path()).ok().zip(std::fs::canonicalize(&src).ok()).filter(|(t, dir)| t.starts_with(dir) && t.is_file());
+                    if inside.is_none() {
+                        return Err(format!("`{shown}` est un lien symbolique dont la cible n'est pas un fichier du répertoire monté `{}` : dans le conteneur il se résout sous `{}` et ne désigne pas le même fichier. Remplacez-le par le fichier lui-même, ou par un lien interne au répertoire", display(&src), v.target));
+                    }
+                } else if !kind.is_file() {
                     continue;
                 }
                 scripts.push(Script { name, source: display(&e.path().to_string_lossy()) });
@@ -90,7 +104,20 @@ pub fn hash(scripts: &[Script], project_dir: &FsPath) -> Result<String, String> 
         let p = project_dir.join(s.source.trim_start_matches("./"));
         h.update(s.name.as_bytes());
         h.update([0]);
-        h.update(std::fs::read(&p).map_err(|e| format!("{} : {e}", p.display()))?);
+        // En flux : un dump de plusieurs Gio ne se charge pas en mémoire.
+        let mut f = std::fs::File::open(&p).map_err(|e| format!("{} : {e}", p.display()))?;
+        let mut buf = vec![0u8; 64 * 1024];
+        loop {
+            let n = match std::io::Read::read(&mut f, &mut buf) {
+                Ok(n) => n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(format!("{} : {e}", p.display())),
+            };
+            if n == 0 {
+                break;
+            }
+            h.update(&buf[..n]);
+        }
         h.update([0]);
     }
     Ok(h.finalize().iter().take(16).map(|b| format!("{b:02x}")).collect())
@@ -132,6 +159,10 @@ const POSTGRES_RUNNER: &str = r#"#!/bin/sh
 # Généré par clever-compose : rejoue les scripts d'initialisation contre
 # l'addon, une fois par contenu (table témoin cc_compose_init).
 set -eu
+# Un .sql.gz corrompu doit faire échouer la tâche, pas seulement le client :
+# `pipefail` là où le shell le connaît, et `gunzip -t` avant chaque archive
+# (dash ancien sans `pipefail`).
+if (set -o pipefail) 2>/dev/null; then set -o pipefail; fi
 export PGPASSWORD="$POSTGRESQL_ADDON_PASSWORD"
 PSQL="psql -v ON_ERROR_STOP=1 -h $POSTGRESQL_ADDON_HOST -p $POSTGRESQL_ADDON_PORT -U $POSTGRESQL_ADDON_USER -d $POSTGRESQL_ADDON_DB"
 $PSQL -qtAc "CREATE TABLE IF NOT EXISTS cc_compose_init (hash text PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now())"
@@ -145,7 +176,7 @@ for f in "${CLEVER_COMPOSE_INIT_DIR:-/cc-init}"/*; do
   case "$f" in
     *.sh)     echo "cc-compose init : $f"; sh "$f" ;;
     *.sql)    echo "cc-compose init : $f"; $PSQL -f "$f" ;;
-    *.sql.gz) echo "cc-compose init : $f"; gunzip -c "$f" | $PSQL ;;
+    *.sql.gz) echo "cc-compose init : $f"; gunzip -t "$f"; gunzip -c "$f" | $PSQL ;;
     *.dump)   echo "cc-compose init : $f"; pg_restore --no-owner --no-privileges --no-acl -h "$POSTGRESQL_ADDON_HOST" -p "$POSTGRESQL_ADDON_PORT" -U "$POSTGRESQL_ADDON_USER" -d "$POSTGRESQL_ADDON_DB" "$f" ;;
     *)        echo "cc-compose init : $f ignoré" ;;
   esac
@@ -158,6 +189,8 @@ const MYSQL_RUNNER: &str = r#"#!/bin/sh
 # Généré par clever-compose : rejoue les scripts d'initialisation contre
 # l'addon, une fois par contenu (table témoin cc_compose_init).
 set -eu
+# Voir le runner PostgreSQL : `pipefail` si possible, `gunzip -t` toujours.
+if (set -o pipefail) 2>/dev/null; then set -o pipefail; fi
 export MYSQL_PWD="$MYSQL_ADDON_PASSWORD"
 MYSQL="mysql -h $MYSQL_ADDON_HOST -P $MYSQL_ADDON_PORT -u $MYSQL_ADDON_USER $MYSQL_ADDON_DB"
 $MYSQL -e "CREATE TABLE IF NOT EXISTS cc_compose_init (hash VARCHAR(64) PRIMARY KEY, applied_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP)"
@@ -170,7 +203,7 @@ for f in "${CLEVER_COMPOSE_INIT_DIR:-/cc-init}"/*; do
   case "$f" in
     *.sh)     echo "cc-compose init : $f"; sh "$f" ;;
     *.sql)    echo "cc-compose init : $f"; $MYSQL < "$f" ;;
-    *.sql.gz) echo "cc-compose init : $f"; gunzip -c "$f" | $MYSQL ;;
+    *.sql.gz) echo "cc-compose init : $f"; gunzip -t "$f"; gunzip -c "$f" | $MYSQL ;;
     *)        echo "cc-compose init : $f ignoré" ;;
   esac
 done
@@ -342,6 +375,12 @@ pub fn seed_plan(plan: &Plan, service: &str, dump: &FsPath, project_dir: &FsPath
     if !has_ext(&name, exts) {
         return Err(format!("`{name}` : pour {} un dump est un fichier {}", rec.kind, exts.join(", ")));
     }
+    // Plafond du dépôt synthétique vérifié avant l'empreinte : un dump trop
+    // gros pour la tâche sur la plateforme est refusé sans être lu.
+    let size = std::fs::metadata(&abs).map_err(|e| format!("{} : {e}", abs.display()))?.len();
+    if !local && size > super::sources::MAX_REPO {
+        return Err(format!("{} : {} Mio, au-delà des {} Mio qu'une tâche sur la plateforme peut embarquer ; chargez-le en local (`seed --local`)", abs.display(), size / (1024 * 1024), super::sources::MAX_REPO / (1024 * 1024)));
+    }
     let scripts = vec![Script { name, source: rel }];
     let h = hash(&scripts, project_dir)?;
     let (image, script) = runner(&rec, addon.version.as_deref()).ok_or("fournisseur sans image d'exécution")?;
@@ -355,4 +394,64 @@ pub fn seed_plan(plan: &Plan, service: &str, dump: &FsPath, project_dir: &FsPath
         task.run = RunWhere::Local;
     }
     Ok(Plan { project: plan.project.clone(), spec_hash: plan.spec_hash.clone(), resources: vec![Resource::Addon(addon), Resource::App(task)], assets: false })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tmp(name: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("cc-compose-initdb-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn service(src: &FsPath) -> crate::compose::model::Service {
+        let mount = serde_json::json!({"type": "bind", "source": src.to_string_lossy(), "target": "/docker-entrypoint-initdb.d"});
+        crate::compose::model::Service { volumes: vec![serde_json::from_value(mount).unwrap()], ..Default::default() }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_scripts_inside_mount_are_kept_others_refused() {
+        let root = tmp("links");
+        let init = root.join("init");
+        std::fs::create_dir_all(init.join("lib")).unwrap();
+        std::fs::write(init.join("lib/schema.sql"), "select 1;").unwrap();
+        std::fs::write(init.join("02-data.sql"), "select 2;").unwrap();
+        std::os::unix::fs::symlink("lib/schema.sql", init.join("01-schema.sql")).unwrap();
+        let rec = super::super::addons::recognize("postgres:17").unwrap();
+        let shown = |s: &str| s.to_string();
+        let scripts = collect(&service(&init), &rec, &root, &shown).unwrap();
+        assert_eq!(scripts.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), vec!["01-schema.sql", "02-data.sql"]);
+        // Cible hors du répertoire monté : refusée, pas ignorée.
+        std::fs::write(root.join("shared.sql"), "select 3;").unwrap();
+        std::os::unix::fs::symlink("../shared.sql", init.join("03-shared.sql")).unwrap();
+        let e = collect(&service(&init), &rec, &root, &shown).unwrap_err();
+        assert!(e.contains("03-shared.sql"), "{e}");
+    }
+
+    #[test]
+    fn hash_streams_content() {
+        let root = tmp("hash");
+        std::fs::write(root.join("a.sql"), vec![b'x'; 200 * 1024]).unwrap();
+        let scripts = vec![Script { name: "a.sql".into(), source: "./a.sql".into() }];
+        let h = hash(&scripts, &root).unwrap();
+        use sha2::{Digest, Sha256};
+        let mut expected = Sha256::new();
+        expected.update(b"a.sql\0");
+        expected.update(vec![b'x'; 200 * 1024]);
+        expected.update([0]);
+        let expected: String = expected.finalize().iter().take(16).map(|b| format!("{b:02x}")).collect();
+        assert_eq!(h, expected);
+    }
+
+    #[test]
+    fn gzip_runners_check_gunzip_status() {
+        for r in [POSTGRES_RUNNER, MYSQL_RUNNER] {
+            assert!(r.contains("if (set -o pipefail) 2>/dev/null; then set -o pipefail; fi"));
+            assert!(r.contains(r#"gunzip -t "$f"; gunzip -c "$f" |"#));
+        }
+    }
 }

@@ -66,10 +66,10 @@ pub fn dockerfile(app: &App, project_dir: &FsPath) -> Result<String, String> {
         }
     };
     for (i, f) in files.iter().enumerate() {
-        out.push_str(&format!("COPY cc-files/{i} {}\n", f.target));
+        out.push_str(&copy(&format!("cc-files/{i}"), &f.target));
     }
     for (i, g) in generated.iter().enumerate() {
-        out.push_str(&format!("COPY cc-generated/{i} {}\n", g.target));
+        out.push_str(&copy(&format!("cc-generated/{i}"), &g.target));
     }
     // Uid numérique : une image `FROM scratch` (Vikunja) n'a pas de
     // `/etc/passwd`, et Docker refuse de lancer un `USER root` qu'il ne
@@ -88,6 +88,18 @@ pub fn dockerfile(app: &App, project_dir: &FsPath) -> Result<String, String> {
     out.push_str(&format!("COPY cc-shim.json {CONFIG_PATH}\n"));
     out.push_str("ENTRYPOINT [\"/cc-shim\"]\n");
     Ok(out)
+}
+
+/// Instruction `COPY` : forme JSON quand la cible contient un blanc ou un
+/// guillemet (`/cc-init/01 schema.sql`), que la forme simple couperait en
+/// plusieurs arguments.
+fn copy(source: &str, target: &str) -> String {
+    if target.chars().any(|c| c.is_whitespace() || c == '"') {
+        let quote = |s: &str| serde_json::to_string(s).unwrap_or_default();
+        format!("COPY [{}, {}]\n", quote(source), quote(target))
+    } else {
+        format!("COPY {source} {target}\n")
+    }
 }
 
 /// Configuration figée du shim, sérialisée de façon stable.
@@ -129,4 +141,16 @@ pub fn files(app: &App, project_dir: &FsPath) -> Result<Vec<File>, String> {
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::copy;
+
+    #[test]
+    fn copy_quotes_targets_with_spaces() {
+        assert_eq!(copy("cc-files/0", "/etc/app.conf"), "COPY cc-files/0 /etc/app.conf\n");
+        assert_eq!(copy("cc-files/0", "/cc-init/01 schema.sql"), "COPY [\"cc-files/0\", \"/cc-init/01 schema.sql\"]\n");
+        assert_eq!(copy("cc-files/1", "/a\"b"), "COPY [\"cc-files/1\", \"/a\\\"b\"]\n");
+    }
 }
