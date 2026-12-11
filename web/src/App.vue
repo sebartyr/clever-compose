@@ -3,7 +3,7 @@
      journal des opérations. Toutes les commandes de la CLI sont ici. -->
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref, watch } from 'vue';
-import { api, currentOrg, hasApiKey, setApiKey, setTokens, type OnLog, type Stream } from './api';
+import { api, beginLoginState, currentOrg, hasApiKey, LOGIN_PARAM, setApiKey, setTokens, takeLoginState, type OnLog, type Stream } from './api';
 import { val } from './dom';
 import { graphFromInventory, graphFromPlan } from './graph';
 import Diagram from './components/Diagram.vue';
@@ -56,7 +56,7 @@ const submitKey = async () => {
 const startLogin = async () => {
   login.error = ''; login.started = true;
   try {
-    const r = await api.login();
+    const r = await api.login(beginLoginState());
     login.url = r.url;
     location.href = r.url;
   } catch (e) { login.error = (e as Error).message; login.started = false; }
@@ -125,10 +125,20 @@ const downloadFile = () => {
 };
 const refreshSession = async () => {
   // Jetons rendus par le callback OAuth dans le fragment.
+  // Acceptés seulement si cet onglet a lancé la connexion (aléa de
+  // `beginLoginState` revenu dans `?cc_login=`) : un lien forgé avec les
+  // jetons d'un autre compte n'y connecte pas l'utilisateur.
+  const search = new URLSearchParams(location.search);
+  const state = search.get(LOGIN_PARAM);
   if (location.hash.startsWith('#token=')) {
     const h = new URLSearchParams(location.hash.slice(1));
-    setTokens({ token: h.get('token') || '', secret: h.get('secret') || '' });
-    history.replaceState(null, '', location.pathname + location.search);
+    if (takeLoginState(state)) setTokens({ token: h.get('token') || '', secret: h.get('secret') || '' });
+    else notify(new Error('jetons de connexion ignorés : cette connexion n’a pas été lancée depuis cet onglet'));
+  }
+  if (location.hash.startsWith('#token=') || state !== null) {
+    search.delete(LOGIN_PARAM);
+    const q = search.toString();
+    history.replaceState(null, '', location.pathname + (q ? '?' + q : ''));
   }
   session.value = await api.session();
   session.value.org = currentOrg();

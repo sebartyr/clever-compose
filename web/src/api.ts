@@ -36,6 +36,23 @@ try { tokens = JSON.parse(sessionStorage.getItem('clever-compose.tokens') || 'nu
 export const hasTokens = () => !!(tokens && tokens.token && tokens.secret);
 export const setTokens = (t: Partial<Tokens> | null) => { tokens = t && t.token && t.secret ? { token: t.token, secret: t.secret, email: t.email || '' } : null; try { if (tokens) sessionStorage.setItem('clever-compose.tokens', JSON.stringify(tokens)); else sessionStorage.removeItem('clever-compose.tokens'); } catch { /* stockage indisponible */ } };
 export const tokensEmail = () => (tokens && tokens.email) || '';
+// Connexion en cours dans cet onglet : l'aléa envoyé avec `return`, à
+// retrouver au retour du callback (anti login-CSRF).
+export const LOGIN_PARAM = 'cc_login';
+const LOGIN_KEY = 'clever-compose.login-state';
+export const beginLoginState = (): string => {
+  const a = new Uint8Array(16);
+  crypto.getRandomValues(a);
+  const state = Array.from(a, (b) => b.toString(16).padStart(2, '0')).join('');
+  try { sessionStorage.setItem(LOGIN_KEY, state); } catch { /* stockage indisponible */ }
+  return state;
+};
+/** Consomme l'aléa de l'onglet : vrai seulement s'il égale `got`. */
+export const takeLoginState = (got: string | null): boolean => {
+  let expected: string | null = null;
+  try { expected = sessionStorage.getItem(LOGIN_KEY); sessionStorage.removeItem(LOGIN_KEY); } catch { /* stockage indisponible */ }
+  return !!expected && !!got && expected === got;
+};
 let org = '';
 try { org = localStorage.getItem('clever-compose.org') || ''; } catch { /* stockage indisponible */ }
 export const currentOrg = () => org;
@@ -87,7 +104,12 @@ export const api = {
   // Retour après la danse : relatif quand l'API sert la page (même
   // origine), absolu quand elle est ailleurs (VITE_API_URL, origine à
   // passer en --cors au serveur).
-  login: () => json<{ mode: string; url: string }>('POST', '/api/session/login', { return: API_BASE ? location.origin + location.pathname : location.pathname }),
+  // `state` (aléa propre à l'onglet) revient dans l'URL de retour : seuls
+  // des jetons rendus pour une connexion lancée ici sont acceptés.
+  login: (state: string) => {
+    const back = (API_BASE ? location.origin + location.pathname : location.pathname) + '?' + LOGIN_PARAM + '=' + encodeURIComponent(state);
+    return json<{ mode: string; url: string }>('POST', '/api/session/login', { return: back });
+  },
 
   async uploadDump(id: string, file: File): Promise<{ path: string; size: number }> {
     const form = new FormData();
@@ -130,7 +152,10 @@ export const api = {
       let data: string[] = [];
       for (;;) {
         const { value, done: end } = await reader.read();
-        if (end) break;
+        // Flux fermé sans `done` : connexion coupée (proxy, redémarrage)
+        // ou tâche serveur interrompue. L'issue réelle est inconnue : ce
+        // n'est pas un succès.
+        if (end) throw new Error('flux interrompu avant la fin de l’opération (connexion coupée ou serveur arrêté) : issue inconnue, vérifiez l’état du projet');
         buffer += decoder.decode(value, { stream: true });
         let idx;
         while ((idx = buffer.indexOf('\n')) >= 0) {
