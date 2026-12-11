@@ -215,7 +215,7 @@ pub fn set_xclever(text: &str, service: &str, entries: &[Entry<'_>]) -> Result<S
             }
         }
     }
-    Ok(join_like(&out, &text))
+    Ok(join_like(&out, text))
 }
 
 #[cfg(test)]
