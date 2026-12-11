@@ -14,6 +14,7 @@ use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::time::Duration;
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use cc_compose_model::shim::{PlatformPort, TcpRelay, UdpRelay, PLATFORM_HTTP_PORT, PLATFORM_TCP_PORT};
@@ -118,11 +119,21 @@ pub async fn serve_tcp(relay: TcpRelay) {
 }
 
 /// Sources UDP suivies au plus : 4040 est public, des sources forgées ne
-/// doivent pas épuiser sockets et mémoire. Au-delà, les nouvelles sources
-/// sont ignorées jusqu'à expiration d'entrées.
+/// doivent pas épuiser sockets et mémoire. Au-delà, une nouvelle source
+/// évince la moins récemment active : un client en cours d'échange garde sa
+/// place, un flot de sources forgées ne fait que se remplacer lui-même.
 const UDP_MAX_SOURCES: usize = 4096;
-/// Une source sans trafic retour depuis ce délai est oubliée.
+/// Une source sans trafic, dans un sens ou dans l'autre, depuis ce délai est
+/// oubliée.
 const UDP_IDLE: Duration = Duration::from_secs(60);
+
+/// Source UDP suivie : son socket vers la cible, sa dernière activité
+/// (millisecondes depuis le démarrage du relais) et sa tâche de retour.
+struct UdpSource {
+    sock: Arc<UdpSocket>,
+    last: Arc<AtomicU64>,
+    task: tokio::task::AbortHandle,
+}
 
 /// Redirection UDP : chaque source distante reçoit son propre socket vers la
 /// cible, pour que les réponses reviennent à la bonne source. Une entrée
@@ -138,7 +149,9 @@ pub async fn serve_udp(relay: UdpRelay) {
         }
     };
     eprintln!("cc-shim: {listen} relayé vers {target} (udp)");
-    let table: Arc<Mutex<HashMap<SocketAddr, Arc<UdpSocket>>>> = Arc::new(Mutex::new(HashMap::new()));
+    let epoch = tokio::time::Instant::now();
+    let now = move || epoch.elapsed().as_millis() as u64;
+    let table: Arc<Mutex<HashMap<SocketAddr, UdpSource>>> = Arc::new(Mutex::new(HashMap::new()));
     let mut buf = vec![0u8; 65535];
     loop {
         let (n, from) = match inbound.recv_from(&mut buf).await {
@@ -151,33 +164,58 @@ pub async fn serve_udp(relay: UdpRelay) {
         let sock = {
             let mut t = table.lock().await;
             match t.get(&from) {
-                Some(s) => s.clone(),
+                Some(src) => {
+                    src.last.store(now(), Ordering::Relaxed);
+                    src.sock.clone()
+                }
                 None => {
-                    if t.len() >= UDP_MAX_SOURCES {
-                        continue;
-                    }
                     let Ok(s) = UdpSocket::bind("127.0.0.1:0").await else { continue };
                     if s.connect(target).await.is_err() {
                         continue;
                     }
-                    let s = Arc::new(s);
-                    t.insert(from, s.clone());
-                    // Réponses de la cible vers la source, puis expiration.
-                    let (inbound, table, s2) = (inbound.clone(), table.clone(), s.clone());
-                    tokio::spawn(async move {
-                        let mut rbuf = vec![0u8; 65535];
-                        // Réponses vers le client d'origine, jusqu'à UDP_IDLE sans trafic.
-                        while let Ok(Ok(n)) = tokio::time::timeout(UDP_IDLE, s2.recv(&mut rbuf)).await {
-                            let _ = inbound.send_to(&rbuf[..n], from).await;
+                    if t.len() >= UDP_MAX_SOURCES {
+                        if let Some(oldest) = least_recent(&t) {
+                            if let Some(evicted) = t.remove(&oldest) {
+                                evicted.task.abort();
+                            }
                         }
-                        table.lock().await.remove(&from);
+                    }
+                    let s = Arc::new(s);
+                    let last = Arc::new(AtomicU64::new(now()));
+                    // Réponses de la cible vers la source, puis expiration.
+                    let (inbound, table, s2, last2) = (inbound.clone(), table.clone(), s.clone(), last.clone());
+                    let task = tokio::spawn(async move {
+                        let mut rbuf = vec![0u8; 65535];
+                        loop {
+                            let idle = Duration::from_millis(now().saturating_sub(last2.load(Ordering::Relaxed)));
+                            let Some(left) = UDP_IDLE.checked_sub(idle).filter(|d| !d.is_zero()) else { break };
+                            match tokio::time::timeout(left, s2.recv(&mut rbuf)).await {
+                                Ok(Ok(n)) => {
+                                    last2.store(now(), Ordering::Relaxed);
+                                    let _ = inbound.send_to(&rbuf[..n], from).await;
+                                }
+                                Ok(Err(_)) => break,
+                                // Délai écoulé : le trafic entrant a pu rafraîchir l'entrée.
+                                Err(_) => continue,
+                            }
+                        }
+                        let mut t = table.lock().await;
+                        if t.get(&from).is_some_and(|src| Arc::ptr_eq(&src.sock, &s2)) {
+                            t.remove(&from);
+                        }
                     });
+                    t.insert(from, UdpSource { sock: s.clone(), last, task: task.abort_handle() });
                     s
                 }
             }
         };
         let _ = sock.send(&buf[..n]).await;
     }
+}
+
+/// Source la moins récemment active.
+fn least_recent(table: &HashMap<SocketAddr, UdpSource>) -> Option<SocketAddr> {
+    table.iter().min_by_key(|(_, src)| src.last.load(Ordering::Relaxed)).map(|(addr, _)| *addr)
 }
 
 /// Vrai si un processus écoute déjà sur `port` en local (IPv4 ou IPv6), sondé
@@ -261,6 +299,22 @@ mod tests {
         let mut out = String::new();
         s.read_to_string(&mut out).await.unwrap();
         out
+    }
+
+    /// Table pleine : la source évincée est la moins récemment active, pas
+    /// la plus ancienne en date d'arrivée.
+    #[tokio::test]
+    async fn eviction_vise_la_source_la_moins_recemment_active() {
+        let mut table = HashMap::new();
+        for (port, last) in [(1u16, 500u64), (2, 100), (3, 900)] {
+            let sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+            let task = tokio::spawn(async {}).abort_handle();
+            table.insert(local(port), UdpSource { sock, last: Arc::new(AtomicU64::new(last)), task });
+        }
+        assert_eq!(least_recent(&table), Some(local(2)));
+        // Trafic entrant sur la source 2 : elle se rafraîchit.
+        table[&local(2)].last.store(1000, Ordering::Relaxed);
+        assert_eq!(least_recent(&table), Some(local(1)));
     }
 
     #[tokio::test]
